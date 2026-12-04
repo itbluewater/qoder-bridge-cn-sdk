@@ -5,6 +5,7 @@ const { randomUUID } = require('node:crypto');
 const { AppError } = require('./errors');
 const { log } = require('./logger');
 const { redactString } = require('./redact');
+const { trackRequest, extractTextFromMessages } = require('./usage');
 
 const invalid = message => new AppError(400, 'invalid_request', message, 'invalid_request_error');
 
@@ -258,7 +259,60 @@ async function serve(req, res, anthropic, runTransport) {
     else res.json({ id, object: 'chat.completion', created, model, choices: [{ index: 0, finish_reason: reason,
       message: { role: 'assistant', content: text || null, ...(calls.length ? { tool_calls: calls.map(b => ({ id: b.id, type: 'function', function: { name: b.name, arguments: b.text } })) } : {}) } }], usage: openaiUsage });
     log('model request completed', { transport, model, tool_calls: calls.length, input_tokens: usage.input_tokens, output_tokens: usage.output_tokens });
+    trackRequest({ model, inputText: extractTextFromMessages(req.body.messages), outputText: text, isError: false });
+  } catch (error) {
+    trackRequest({ model: req.body?.model, inputText: extractTextFromMessages(req.body?.messages), outputText: '', isError: true });
+    throw error;
   } finally { res.removeListener('close', abort); }
 }
 
-module.exports = { buildRequest, frames, serve };
+// Local token estimation only; these helpers never build inference prompts.
+function tokenCountText(content) {
+  if (content == null) return '';
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return String(content);
+
+  return content
+    .map((part) => {
+      if (typeof part === 'string') return part;
+      if (!part || typeof part !== 'object') return '';
+      if (part.type === 'text') return part.text || '';
+      if (part.type === 'tool_result') {
+        const toolText = tokenCountText(part.content);
+        return toolText ? `<tool_result id="${part.tool_use_id || ''}">\n${toolText}\n</tool_result>` : '';
+      }
+      if (part.type === 'tool_use') {
+        return `<tool_use name="${part.name || ''}" id="${part.id || ''}">\n${JSON.stringify(part.input || {})}\n</tool_use>`;
+      }
+      if (part.type === 'image') {
+        const mediaType = part.source?.media_type || 'unknown';
+        return `[image: ${mediaType}]`;
+      }
+      if (part.type === 'thinking') {
+        return part.thinking ? `[thinking]\n${part.thinking}` : '';
+      }
+      if (part.type === 'document') {
+        const label = part.name || part.source?.media_type || 'file';
+        return `[document: ${label}]`;
+      }
+      if (part.type) {
+        return `[unsupported content: ${part.type}]`;
+      }
+      if (part.text) return part.text;
+      return '';
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+function estimateAnthropicInputTokens(body) {
+  const text = [
+    tokenCountText(body?.system),
+    ...(Array.isArray(body?.messages)
+      ? body.messages.map((message) => tokenCountText(message.content))
+      : []),
+  ].join('\n');
+  return Math.max(1, Math.ceil(text.length / 4));
+}
+
+module.exports = { buildRequest, frames, serve, estimateAnthropicInputTokens };

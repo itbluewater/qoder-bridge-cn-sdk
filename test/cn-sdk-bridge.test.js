@@ -5,6 +5,11 @@ const fs = require('node:fs');
 const { CfWorkerJsonSchemaValidator } = require('@modelcontextprotocol/sdk/validation/cfworker');
 const { SessionBridge, conversation, toolName, transcriptStore } = require('../clean/qodercn-sdk-bridge');
 const { buildRequest, frames } = require('../clean/api-codec');
+const { once } = require('node:events');
+const { createApp } = require('../clean/app');
+const nativeBridge = require('../clean/qodercn-sdk-bridge');
+const qoderCli = require('../clean/qodercn-cli');
+const { clearDynamicModels } = require('../clean/models');
 
 // This fake never imports the Qoder SDK or launches a process. It exercises the
 // HTTP handoff while the same MCP handler is suspended, then resolves that call.
@@ -253,4 +258,124 @@ test('a duplicate startup request waits for the same initialization instead of r
     assert.equal(fake.queries.length, 1);
     assert.equal(fake.starts(), 1);
   } finally { await bridge.close(); }
+});
+
+test('HTTP aliases, both API formats and streaming keep using the same SDK/MCP flow', async t => {
+  const fake = fakeRuntime();
+  t.mock.method(SessionBridge.prototype, 'runtime', async () => ({ ...fake.runtime, daemon: { async stop() {} } }));
+  let modelLists = 0;
+  t.mock.method(qoderCli, 'listCliModels', async () => {
+    modelLists++;
+    return [{ id: 'step-5', name: 'Step 5', cliModel: 'step-5', reasoning: true }];
+  });
+  const previousKey = process.env.PROXY_API_KEY;
+  process.env.PROXY_API_KEY = 'local-http-test-key';
+  const app = createApp();
+  const server = app.listen(0, '127.0.0.1');
+  let serial = 0;
+  try {
+    await once(server, 'listening');
+    const base = 'http://127.0.0.1:' + server.address().port;
+    const headers = { 'x-api-key': process.env.PROXY_API_KEY };
+    const post = (path, body, extra = {}) => fetch(base + path, {
+      method: 'POST', headers: { ...headers, 'Content-Type': 'application/json',
+        'X-Qoder-Bridge-Session': 'http-' + serial++, ...extra },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
+    });
+    assert.deepEqual(await (await fetch(base + '/health')).json(), { ok: true });
+    assert.equal((await (await fetch(base + '/')).json()).cli_backend, 'cn');
+    const redirect = await fetch(base + '/ui', { redirect: 'manual' });
+    assert.equal(redirect.status, 301);
+    assert.equal(redirect.headers.get('location'), '/ui/');
+    assert.match(await (await fetch(base + '/ui/')).text(), /<html/i);
+    assert.equal((await fetch(base + '/ui/app.js')).status, 200);
+    await Promise.all([app.refreshDynamicModels(), app.refreshDynamicModels()]);
+    assert.equal(modelLists, 1);
+    // Preserve the original public metadata alias; versioned APIs need a key.
+    assert.equal((await fetch(base + '/models')).status, 200);
+    assert.equal((await fetch(base + '/v1/models')).status, 401);
+    for (const prefix of ['', '/v1', '/v1/v1']) {
+      const models = await (await fetch(base + prefix + '/models', { headers })).json();
+      assert.ok(models.data.some(model => model.id === 'step-5'));
+      const estimate = await post(prefix + '/messages/count_tokens', { system: 'ABCD', messages: [{ role: 'user', content: 'abcdefgh' }] });
+      assert.deepEqual(await estimate.json(), { input_tokens: 4 });
+      const denied = await post(prefix + '/messages', { messages: [{ role: 'user', content: 'hello' }] }, { 'x-api-key': 'wrong' });
+      assert.equal(denied.status, 401);
+      assert.equal((await denied.json()).type, 'error');
+      for (const anthropic of [false, true]) {
+        for (const suffix of ['', '/']) {
+          const request = { model: 'deepseek-flash', messages: [{ role: 'user', content: 'hello' }] };
+          const path = prefix + (anthropic ? '/messages' : '/chat/completions') + suffix;
+          const response = await post(path, request);
+          assert.equal(response.status, 200);
+          assert.equal(response.headers.get('x-qoder-transport'), 'mcp-native');
+          assert.ok(response.headers.get('x-qoder-bridge-session'));
+          const result = await response.json();
+          assert.equal(anthropic ? result.content[0].text : result.choices[0].message.content, 'reply:hello');
+        }
+      }
+    }
+    for (const path of ['/V1/MESSAGES/', '/V1/CHAT/COMPLETIONS/']) {
+      const response = await post(path, { model: 'deepseek-flash', messages: [{ role: 'user', content: 'hello' }] });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('x-qoder-transport'), 'mcp-native');
+      await response.json();
+    }
+    const beforeDenied = fake.queries.length;
+    const foreign = await post('/v1/messages', { messages: [{ role: 'user', content: 'hello' }] }, { Origin: 'https://example.invalid' });
+    assert.equal(foreign.status, 403);
+    assert.equal(fake.queries.length, beforeDenied);
+    const invalid = await post('/v1/messages', { messages: [] });
+    assert.equal(invalid.status, 400);
+    assert.equal((await invalid.json()).type, 'error');
+
+    for (const anthropic of [false, true]) {
+      const path = anthropic ? '/v1/messages' : '/v1/chat/completions';
+      const streamed = await post(path, { model: 'deepseek-flash', stream: true, messages: [{ role: 'user', content: 'hello' }] });
+      const events = await streamed.text();
+      assert.equal(streamed.status, 200);
+      assert.match(events, /reply:hello/);
+      assert.match(events, anthropic ? /event: message_stop/ : /data: \[DONE\]/);
+      const request = { model: 'deepseek-flash', messages: [{ role: 'user', content: 'TOOLS' }],
+        tools: tools.map(tool => anthropic ? { name: tool.name, input_schema: schema }
+          : { type: 'function', function: { name: tool.name, parameters: schema } }) };
+      const firstResponse = await post(path, request);
+      assert.equal(firstResponse.status, 200);
+      const first = await firstResponse.json();
+      const assistant = anthropic ? { role: 'assistant', content: first.content } : first.choices[0].message;
+      const ids = anthropic ? first.content.map(block => block.id) : assistant.tool_calls.map(call => call.id);
+      assert.equal(ids.length, 2);
+      const query = fake.queries.at(-1);
+      assert.equal(query.results.length, 0);
+      const continuation = { ...request, messages: [...request.messages, assistant,
+        ...(anthropic ? [{ role: 'user', content: [
+          ...ids.map((id, i) => ({ type: 'tool_result', tool_use_id: id, content: i ? 'failed' : 'read content', ...(i ? { is_error: true } : {}) })),
+          { type: 'text', text: 'Continue' },
+        ] }] : [
+          ...ids.map((id, i) => ({ role: 'tool', tool_call_id: id, content: i ? 'failed' : 'read content', ...(i ? { is_error: true } : {}) })),
+          { role: 'user', content: 'Continue' },
+        ]),
+      ] };
+      const count = fake.queries.length;
+      const completed = await post(path, continuation);
+      assert.equal(completed.status, 200);
+      const result = await completed.json();
+      assert.equal(anthropic ? result.content[0].text : result.choices[0].message.content, 'receipt');
+      assert.equal(fake.queries.length, count);
+      assert.equal(query.results[1].isError, true);
+      assert.equal(query.inputs[1].shouldQuery, false);
+    }
+    const usage = await (await fetch(base + '/usage/local', { headers })).json();
+    assert.ok(usage.totalRequests >= 10);
+    assert.ok(usage.estimatedTotalTokens > 0);
+    assert.equal((await post('/usage/reset-local', {})).status, 200);
+    assert.equal((await (await fetch(base + '/usage/local', { headers })).json()).totalRequests, 0);
+  } finally {
+    await nativeBridge.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    clearDynamicModels();
+    if (previousKey === undefined) delete process.env.PROXY_API_KEY;
+    else process.env.PROXY_API_KEY = previousKey;
+  }
 });

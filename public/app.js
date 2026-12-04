@@ -156,11 +156,10 @@ function loadDashboard() {
 
   Promise.all([api('/'), api('/health'), api('/v1/models')])
     .then(function (data) {
-      var info = data[0];
       var models = data[2];
       var modelCount = models.data ? models.data.length : 0;
 
-      var backendName = info.cli_backend === 'global' ? 'Global (qodercli)' : 'CN (qoderclicn)';
+      var backendName = 'CN (qoderclicn)';
 
       container.innerHTML =
         '<div class="stat-grid">' +

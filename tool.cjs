@@ -71,9 +71,9 @@ async function start(config) {
   });
   for (const file of [serverPath, cliPath]) if (!fs.existsSync(file)) throw new Error('缺少运行文件: ' + file);
   const env = {...process.env, PORT: String(config.port), PROXY_API_KEY: config.apiKey,
-    CLI_COMMAND: cliPath, CLI_BACKEND: 'cn', CLI_USE_SAVED_LOGIN: '1',
+    CLI_COMMAND: cliPath,
     QODERCN_TIMEOUT_MS: '180000', QODERCN_REASONING_EFFORT: 'low',
-    QODERCN_CLI_TOOLS: '', SERVER_TOOL_EXECUTION: '', DYNAMIC_MODELS: '1'};
+    DYNAMIC_MODELS: '1'};
   const output = fs.openSync(path.join(dataPath, 'proxy.log'), 'a');
   const error = fs.openSync(path.join(dataPath, 'error.log'), 'a');
   const child = spawn(process.execPath, [serverPath], {cwd: root, env, detached: true,

@@ -37,8 +37,15 @@ function anthropicError(res, error) {
   });
 }
 
+function apiError(req, res, error) {
+  // originalUrl keeps the API prefix when a guard is mounted at /v1.
+  const url = String(req.originalUrl || req.url || req.path || '').split('?')[0];
+  return (/^\/(?:v1\/){0,2}messages(?:\/count_tokens)?\/?$/i.test(url) ? anthropicError : openAiError)(res, error);
+}
+
 module.exports = {
   AppError,
   anthropicError,
   openAiError,
+  apiError,
 };

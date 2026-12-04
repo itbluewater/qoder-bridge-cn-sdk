@@ -1,4 +1,4 @@
-// Static fallback model registry aligned with `qodercli --list-models` (qodercli 1.1.41).
+// Static compatibility aliases; the CN CLI supplies the live model catalog.
 // At runtime, the proxy can dynamically discover live models from `<cli> --list-models`
 // so newly launched or custom models work without manual updates.
 const MODELS = [
@@ -47,7 +47,7 @@ function normalizeModelId(raw) {
 }
 
 /**
- * Parse stdout from `qoderclicn --list-models` / `qodercli --list-models`.
+ * Parse stdout from `qoderclicn --list-models`.
  *
  * Format emitted by Qoder CLI:
  *   MODEL

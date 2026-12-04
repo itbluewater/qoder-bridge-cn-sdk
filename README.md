@@ -18,6 +18,18 @@
 
 当前实现仅使用中国版 SDK/CLI；没有直连模型 HTTP API 后端。
 
+## 代码结构
+
+| 文件 | 职责 |
+| --- | --- |
+| `clean/server.js` | 服务启动与关闭 |
+| `clean/app.js` | HTTP 路由、鉴权、模型目录、用量与网页入口 |
+| `clean/api-codec.js` | Anthropic/OpenAI 请求、响应、流式格式和本地 Token 估算 |
+| `clean/qodercn-sdk-bridge.js` | 唯一的模型推理链路，管理 SDK 会话与 MCP 工具结果 |
+| `clean/qodercn-cli.js` | 共享中国版 CLI 路径和环境，执行 `--list-models` 读取模型目录 |
+
+聊天和工具请求统一经过 `api-codec.js → qodercn-sdk-bridge.js → 中国版 SDK/CLI`。工具由客户端执行；模型目录发现不参与推理。`auth.js`、`errors.js`、`models.js`、`usage.js` 等提供共用功能。
+
 ## 从源码运行
 
 环境：Windows x64、Node.js 24、已登录的官方中国版 Qoder CLI。
@@ -98,7 +110,7 @@ python scripts/build-portable.py --runtime-dir .\runtime
 npm test
 ```
 
-测试使用本地假 SDK、HTTP 服务及临时配置，不调用真实模型或消费 Qoder 积分。覆盖会话初始化与重试、MCP 结果交接、重启恢复、客户端默认参数回填、结构化历史、请求体限制和便携配置。
+测试使用本地假 SDK、HTTP 服务、假 CLI 进程及临时配置，不调用真实模型或消费 Qoder 积分。覆盖会话初始化与重试、MCP 结果交接、重启恢复、客户端默认参数回填、结构化历史、双协议响应和流式输出、接口别名、鉴权、网页入口、用量统计、模型发现失败与超时、请求体限制和便携配置。
 
 已实际验证的环境：Node.js `24.22.2`、中国版 CLI `1.1.101`、中国版 SDK `1.0.61`。曾用 Claude Desktop 的现有会话在 `qwen3.8-flash` 上验证恢复和重试；这不代表所有模型及所有客户端工作流都已验证。
 

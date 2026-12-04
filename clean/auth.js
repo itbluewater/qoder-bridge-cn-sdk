@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
-const { AppError, anthropicError, openAiError } = require('./errors');
+const { AppError, apiError: respondWithError } = require('./errors');
 
 // The proxy binds to 127.0.0.1, but that alone does not make it private:
 //
@@ -110,21 +110,6 @@ function extractPresentedKey(req) {
   const apiKey = req.headers['x-api-key'];
   if (typeof apiKey === 'string' && apiKey.trim()) return apiKey.trim();
   return '';
-}
-
-/**
- * Anthropic clients expect Anthropic-shaped errors; everyone else gets OpenAI's.
- *
- * Uses originalUrl rather than req.path: these guards are mounted with
- * app.use('/v1', …), and Express strips the mount prefix from req.path, so
- * req.path would read "/messages" here.
- */
-function respondWithError(req, res, error) {
-  const url = String(req.originalUrl || req.url || '').split('?')[0];
-  if (url.startsWith('/v1/messages')) {
-    return anthropicError(res, error);
-  }
-  return openAiError(res, error);
 }
 
 function localOnlyGuard(req, res, next) {

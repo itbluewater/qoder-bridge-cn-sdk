@@ -1,6 +1,7 @@
 Qoder 中国版 SDK/MCP 代理 — Windows x64
 
-已通过 8 项本地回归检查（含默认参数回填、HTTP 请求体限制及便携配置），并用 Claude Desktop 现有会话在 qwen3.8-flash 上验证重启恢复和重试。
+已通过 10 项本地回归检查（含双协议 HTTP/流式与工具往返、模型目录、默认参数、请求体限制及便携配置）。
+此前曾用 Claude Desktop 现有会话在 qwen3.8-flash 上验证重启恢复和重试；本次清理未调用真实模型。
 验证停在返回客户端工具调用处，没有执行业务文件编辑；不代表所有模型、全部客户端流程均已验证。
 程序通过 @qodercn-ai/qodercn-agent-sdk 启动自带的中国版 qoderclicn。
 所有模型统一经过中国版 CLI 和 MCP；没有国际版 SDK，也没有直连模型 API 后端。
@@ -20,6 +21,8 @@ OpenAI Chat 兼容地址：http://127.0.0.1:18963/v1
 与旧代理使用同一端口时，应在用户开始测试前手动停止旧代理，再启动本目录的代理。
 
 实现变化
+HTTP 请求统一经过 api-codec.js 与 qodercn-sdk-bridge.js；不再保留旧的 CLI 推理、提示词工具解析和服务端工具执行路径。
+qodercn-cli.js 仅用于共享中国版 CLI 配置和发现模型目录；Token 估算、鉴权、用量和网页接口继续保留。
 官方中国版 SDK 管理 CLI 进程和持续会话。工具结果按调用 ID 回到原来等待中的 MCP 调用。
 正常工具名保留原名称；不兼容模型传输的长名称/特殊字符使用稳定的可读映射，不随目录排序编号。
 客户端工具的 JSON Schema 直接注册为 MCP 工具，使用 MCP SDK 的 JSON Schema 校验器。

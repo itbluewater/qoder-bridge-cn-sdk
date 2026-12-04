@@ -23,9 +23,7 @@ const server = app.listen(PORT, HOST, () => {
   log('security', {
     proxy_api_key: isProxyAuthEnabled() ? 'enabled' : 'not set',
     cross_origin: 'loopback origins only',
-    server_tool_execution: /^(1|true|yes)$/i.test(process.env.SERVER_TOOL_EXECUTION || '')
-      ? 'ENABLED'
-      : 'off',
+    client_tools: 'native MCP',
   });
   if (!isProxyAuthEnabled()) {
     log(

@@ -5,12 +5,13 @@ const os = require('node:os');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { setImmediate: nextTick } = require('node:timers/promises');
-const { AppError, anthropicError, openAiError } = require('./errors');
+const { AppError, apiError } = require('./errors');
 const { apiKeyGuard } = require('./auth');
 const { serve } = require('./api-codec');
 const { log } = require('./logger');
 const { redactString } = require('./redact');
 const { resolveModelRoute } = require('./models');
+const { getCliBackend, getCliEnvironment } = require('./qodercn-cli');
 const childProcess = require('node:child_process');
 const { syncBuiltinESMExports } = require('node:module');
 
@@ -210,9 +211,8 @@ class SessionBridge {
     if (this.stopped) throw new AppError(503, 'bridge_stopping', 'The bridge is stopping.');
     const deps = await this.load();
     if (!this.daemon) {
-      const env = { ...process.env };
-      for (const key of ['QODER_WORKING_DIR', 'QODER_SESSION_ID', 'QODER_SESSION_NAME', 'QODER_APPEND_SYSTEM_PROMPT', 'QODER_MCP_LAZY']) delete env[key];
-      const executable = process.env.CLI_COMMAND || process.env.QODERCN_CLI_PATH || path.join(os.homedir(), '.qoder-cn', 'bin', 'qoderclicn', process.platform === 'win32' ? 'qoderclicn.exe' : 'qoderclicn');
+      const env = getCliEnvironment();
+      const executable = getCliBackend().command;
       configureDaemonSpawn(executable);
       this.daemon = deps.sdk.startDaemon({ auth: deps.sdk.qodercliAuth(), pathToQoderCLIExecutable: executable, launchMode: 'process', env })
         .catch(error => { this.daemon = undefined; throw sdkError(error); });
@@ -556,8 +556,9 @@ async function nativeFetch(_url, options) {
 }
 
 async function middleware(req, res, next) {
-  const anthropic = /^\/(?:v1\/)?(?:v1\/)?messages$/.test(req.path);
-  const chat = /^\/(?:v1\/)?(?:v1\/)?chat\/completions$/.test(req.path);
+  // Match Express' existing case-insensitive, optional-trailing-slash routes.
+  const anthropic = /^\/(?:v1\/){0,2}messages\/?$/i.test(req.path);
+  const chat = /^\/(?:v1\/){0,2}chat\/completions\/?$/i.test(req.path);
   if (req.method !== 'POST' || (!anthropic && !chat)) return next();
   apiKeyGuard(req, res, async () => {
     try {
@@ -569,7 +570,7 @@ async function middleware(req, res, next) {
       error = sdkError(error);
       log('CN SDK request failed', { code: error.code, status: error.status, message: redactString(error.message) });
       if (res.writableEnded || res.destroyed) return;
-      if (!res.headersSent) return (anthropic ? anthropicError : openAiError)(res, error);
+      if (!res.headersSent) return apiError(req, res, error);
       const data = anthropic ? { type: 'error', error: { type: error.type, message: error.message } } : { error: { message: error.message, type: error.type, code: error.code } };
       res.write(`${anthropic ? 'event: error\n' : ''}data: ${JSON.stringify(data)}\n\n`); res.end();
     }
