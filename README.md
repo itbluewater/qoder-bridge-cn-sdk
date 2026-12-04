@@ -2,7 +2,7 @@
 
 在 Windows 本地，将 Claude Desktop、DeepSeek Harness 等客户端的模型请求桥接到**中国版 Qoder CLI**。
 
-所有模型统一使用官方 `@qodercn-ai/qodercn-agent-sdk` 和原生 MCP 工具桥接。客户端继续执行自己工作区内的工具，代理负责请求转换、持续会话和工具结果交接。无需安装 Orca 或 Qwen Code。
+所有模型统一使用官方 `@qodercn-ai/qodercn-agent-sdk` 和原生 MCP 工具桥接。客户端继续执行自己工作区内的工具，代理负责请求转换、持续会话和工具结果交接。
 
 ## 支持范围
 
@@ -59,7 +59,7 @@ node tool.cjs stop
 
 在 **Claude Desktop** 或 **DeepSeek Harness** 对应的供应商入口配置；Claude Code 是另一个独立入口。
 
-默认只监听 `127.0.0.1`。本程序不修改 CC Switch、Orca、Qwen Code 或桌面客户端的配置。
+默认只监听 `127.0.0.1`。本程序不修改 CC Switch 或桌面客户端的配置。
 
 ## 制作 Windows 便携包
 
@@ -78,7 +78,7 @@ runtime/
 python scripts/build-portable.py --runtime-dir .\runtime
 ```
 
-产物位于 `dist/QoderBridge-CN-SDK-Windows-x64.zip`。完整解压后双击 `QoderBridge.cmd`，即可使用菜单登录、启动、查看配置及停止；使用便携包的电脑无需安装 Node.js、Python、Orca 或 Qwen Code。
+产物位于 `dist/QoderBridge-CN-SDK-Windows-x64.zip`。完整解压后双击 `QoderBridge.cmd`，即可使用菜单登录、启动、查看配置及停止；使用便携包的电脑无需安装 Node.js 或 Python。
 
 打包脚本使用文件白名单，不包含 `.env`、`data/`、密钥、日志、对话或工作区文件，也不会启动模型或 CLI。复制已使用的便携文件夹到另一台电脑后，启动工具会生成该机器的新本地密钥；中国版账号仍需在该电脑登录。
 
