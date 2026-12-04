@@ -1,0 +1,20 @@
+Qoder Bridge CN SDK
+
+This project includes source derived from avaritiachaos/qoder-proxy:
+https://github.com/avaritiachaos/qoder-proxy
+Copyright (c) 2026 qoder-proxy contributors.
+The original MIT license is preserved in licenses/qoder-proxy-MIT.txt.
+
+The API conversion code references QwenLM/qwen-code at commit
+f2fd49af7ebdcd33dddbe8a9eee926112558cddf:
+https://github.com/QwenLM/qwen-code
+The reference project's Apache-2.0 license is preserved in
+licenses/QWEN-CODE-LICENSE. Qwen Code is not a runtime dependency.
+
+The official @qodercn-ai/qodercn-agent-sdk and Qoder CN CLI are separate
+third-party components governed by their own licenses and service terms.
+They are not relicensed under this repository's MIT license.
+SDK terms: https://qoder.com/product-service
+
+Node.js is a separate third-party runtime. Portable builds must include
+its NODE-LICENSE.txt alongside the supplied runtime binaries.

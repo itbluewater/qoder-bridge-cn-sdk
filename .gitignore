@@ -1,0 +1,14 @@
+node_modules/
+runtime/
+dist/
+data/
+.runtime/
+.env
+.env.*
+!.env.example
+*.log
+*.pid
+usage.json
+__pycache__/
+.codebase-memory/
+.qoder/

@@ -1,0 +1,107 @@
+# Qoder Bridge CN SDK
+
+在 Windows 本地，将 Claude Desktop、DeepSeek Harness 等客户端的模型请求桥接到**中国版 Qoder CLI**。
+
+所有模型统一使用官方 `@qodercn-ai/qodercn-agent-sdk` 和原生 MCP 工具桥接。客户端继续执行自己工作区内的工具，代理负责请求转换、持续会话和工具结果交接。无需安装 Orca 或 Qwen Code。
+
+## 支持范围
+
+- Anthropic Messages：`http://127.0.0.1:18963/v1/messages`
+- OpenAI Chat Completions：`http://127.0.0.1:18963/v1/chat/completions`
+- 流式与非流式响应、客户端工具调用及失败结果、同批次并行工具调用。
+- 文本、UTF-8 文本/HTML 附件和图片输入；图片能否被理解取决于所选模型。PDF、音频等尚未接入。
+- 工具名保持稳定，长名称或特殊字符名称使用确定性的映射。
+- 历史或配置发生变化时，通过官方 SessionStore 恢复结构化历史。
+- 工具结果按调用 ID 和工具名关联，兼容客户端补入默认参数。
+- 重启后可从完整历史恢复已完成的调用/结果；匹配的重试复用原响应和调用 ID。
+- 默认 JSON 请求体上限为 128 MiB，超限明确返回 `request_too_large`。
+
+当前实现仅使用中国版 SDK/CLI；没有直连模型 HTTP API 后端。
+
+## 从源码运行
+
+环境：Windows x64、Node.js 24、已登录的官方中国版 Qoder CLI。
+
+```powershell
+git clone git@github.com:itbluewater/qoder-bridge-cn-sdk.git
+cd qoder-bridge-cn-sdk
+npm ci --ignore-scripts
+New-Item -ItemType Directory -Force runtime
+```
+
+将你安装的官方中国版 CLI 可执行文件复制到 `runtime/qoderclicn.exe`，再执行：
+
+```powershell
+node tool.cjs login
+node tool.cjs start
+node tool.cjs config
+```
+
+已经登录过中国版 CLI 的本机可以复用登录。使用 `--ignore-scripts` 安装依赖，是为了由你明确提供 CLI，避免 SDK 的安装脚本另行下载其他版本。
+
+启动工具自动生成本地密钥，写入 `data/config.json`。`config` 命令会显示连接地址与密钥。
+
+```powershell
+node tool.cjs status
+node tool.cjs stop
+```
+
+代理在后台运行，关闭启动窗口不会停止它。停止时使用上述命令，或便携版菜单中的“停止代理”。
+
+## CC Switch 配置
+
+| 设置 | 值 |
+| --- | --- |
+| 请求地址 / Anthropic Base URL | `http://127.0.0.1:18963` |
+| OpenAI Base URL | `http://127.0.0.1:18963/v1` |
+| API Key | `node tool.cjs config` 显示的本地密钥 |
+| 模型 | 中国版 CLI 实际提供的模型 ID，例如 `qwen3.8-flash`、`deepseek-flash`、`deepseek-v4-pro`、`step-5` |
+
+在 **Claude Desktop** 或 **DeepSeek Harness** 对应的供应商入口配置；Claude Code 是另一个独立入口。
+
+默认只监听 `127.0.0.1`。本程序不修改 CC Switch、Orca、Qwen Code 或桌面客户端的配置。
+
+## 制作 Windows 便携包
+
+源码仓库不包含运行时二进制、`node_modules` 或已使用过的本地配置。准备一个只放运行时文件的目录，包含：
+
+```text
+runtime/
+  node.exe
+  qoderclicn.exe
+  NODE-LICENSE.txt
+```
+
+在完成 `npm ci --ignore-scripts` 后，使用 Python 3.11 或更新版本打包：
+
+```powershell
+python scripts/build-portable.py --runtime-dir .\runtime
+```
+
+产物位于 `dist/QoderBridge-CN-SDK-Windows-x64.zip`。完整解压后双击 `QoderBridge.cmd`，即可使用菜单登录、启动、查看配置及停止；使用便携包的电脑无需安装 Node.js、Python、Orca 或 Qwen Code。
+
+打包脚本使用文件白名单，不包含 `.env`、`data/`、密钥、日志、对话或工作区文件，也不会启动模型或 CLI。复制已使用的便携文件夹到另一台电脑后，启动工具会生成该机器的新本地密钥；中国版账号仍需在该电脑登录。
+
+## 配置与日志
+
+| 配置 | 默认值 | 作用 |
+| --- | --- | --- |
+| `data/config.json` 中的 `port` | `18963` | 本地监听端口，修改后重启 |
+| `MAX_REQUEST_BODY_BYTES` | `134217728` | HTTP JSON 请求体上限，单位为字节 |
+| `QODER_BRIDGE_SESSION_TTL_MS` | `1800000` | 空闲会话保留时间 |
+
+日志位于 `data/proxy.log` 和 `data/error.log`。`data/config.json` 包含本地密钥，不要提交或分享。手动运行 `clean/server.js` 时可参考 `.env.example`；推荐使用 `tool.cjs` 管理启动。
+
+## 验证
+
+```powershell
+npm test
+```
+
+测试使用本地假 SDK、HTTP 服务及临时配置，不调用真实模型或消费 Qoder 积分。覆盖会话初始化与重试、MCP 结果交接、重启恢复、客户端默认参数回填、结构化历史、请求体限制和便携配置。
+
+已实际验证的环境：Node.js `24.22.2`、中国版 CLI `1.1.101`、中国版 SDK `1.0.61`。曾用 Claude Desktop 的现有会话在 `qwen3.8-flash` 上验证恢复和重试；这不代表所有模型及所有客户端工作流都已验证。
+
+## 许可与来源
+
+本项目采用 MIT 许可证，见 [LICENSE](LICENSE)。包含的上游代码和参考来源见 [NOTICE](NOTICE) 及 [licenses/](licenses/)。Qoder SDK/CLI 和 Node.js 分别遵循其自身许可与服务条款。
