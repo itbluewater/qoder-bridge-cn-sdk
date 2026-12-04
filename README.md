@@ -23,7 +23,7 @@
 环境：Windows x64、Node.js 24、已登录的官方中国版 Qoder CLI。
 
 ```powershell
-git clone git@github.com:itbluewater/qoder-bridge-cn-sdk.git
+git clone ssh://git@github.com/itbluewater/qoder-bridge-cn-sdk.git
 cd qoder-bridge-cn-sdk
 npm ci --ignore-scripts
 New-Item -ItemType Directory -Force runtime
