@@ -10,7 +10,7 @@ test('fresh/copy configurations get private keys and invalid ports are rejected'
   const file = path.join(root, 'data', 'config.json');
   try {
     const first = loadConfig(root);
-    assert.equal(first.port, 18963);
+    assert.equal(first.port, 18964);
     assert.match(first.apiKey, /^[A-Za-z0-9_-]{43}$/);
     assert.equal(first.machineId, machineId);
     assert.deepEqual(loadConfig(root), first);

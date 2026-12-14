@@ -1,6 +1,6 @@
 {
   "name": "qoder-bridge-cn-sdk",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Windows local Anthropic/OpenAI bridge using the official Qoder CN Agent SDK and MCP",
   "main": "clean/server.js",
   "files": [
@@ -8,6 +8,7 @@
     "public/",
     "scripts/",
     "test/",
+    "test-support/",
     "licenses/",
     "tool.cjs",
     "QoderBridge.cmd",
@@ -23,7 +24,7 @@
     "status": "node tool.cjs status",
     "config": "node tool.cjs config",
     "login": "node tool.cjs login",
-    "test": "node --test test/cn-sdk-bridge.test.js test/request-body-limit.test.js test/qodercn-cli.test.js portable.test.cjs"
+    "test": "node --test test/*.test.js portable.test.cjs"
   },
   "keywords": [
     "qoder",

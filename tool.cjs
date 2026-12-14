@@ -11,18 +11,20 @@ const serverPath = path.join(root, 'clean', 'server.js');
 const cliPath = path.join(root, 'runtime', 'qoderclicn.exe');
 const dataPath = path.join(root, 'data');
 const processFile = path.join(dataPath, 'process.json');
+const defaultPort = 18964;
 const machineId = crypto.createHash('sha256').update(os.hostname() + '\0' + os.homedir()).digest('hex');
 
 function loadConfig(folder = root) {
   const file = path.join(folder, 'data', 'config.json');
   let config = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
-  if (!Number.isInteger(config.port ?? 18963) || (config.port ?? 18963) < 1024 || (config.port ?? 18963) > 65535) {
+  const port = config.port ?? defaultPort;
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
     throw new Error('data/config.json 的 port 必须是 1024 至 65535 的整数。');
   }
-  config.port ??= 18963;
+  config.port = port;
   const changedMachine = config.machineId !== machineId;
   if (changedMachine || !config.apiKey) {
-    config = { port: config.port ?? 18963, apiKey: crypto.randomBytes(32).toString('base64url'), machineId };
+    config = { port, apiKey: crypto.randomBytes(32).toString('base64url'), machineId };
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(config, null, 2) + '\n', {mode: 0o600});
   }
@@ -66,11 +68,13 @@ async function start(config) {
   const net = require('node:net');
   await new Promise((resolve, reject) => {
     const probe = net.createServer();
-    probe.once('error', () => reject(new Error(`端口 ${config.port} 已被占用。请先停止旧代理，或修改 data/config.json 的 port。`)));
+    probe.once('error', () => reject(new Error(`端口 ${config.port} 已被占用。请为优化版在 data/config.json 中选择另一个空闲端口。`)));
     probe.listen(config.port, '127.0.0.1', () => probe.close(resolve));
   });
   for (const file of [serverPath, cliPath]) if (!fs.existsSync(file)) throw new Error('缺少运行文件: ' + file);
-  const env = {...process.env, PORT: String(config.port), PROXY_API_KEY: config.apiKey,
+  const receiptDir = path.join(dataPath, 'receipts');
+  fs.mkdirSync(receiptDir, { recursive: true });
+  const env = {...process.env, PORT: String(config.port), PROXY_API_KEY: config.apiKey, QODER_BRIDGE_BASH_RECEIPTS: receiptDir,
     CLI_COMMAND: cliPath,
     QODERCN_TIMEOUT_MS: '180000', QODERCN_REASONING_EFFORT: 'low',
     DYNAMIC_MODELS: '1'};
@@ -106,17 +110,61 @@ function stop() {
   console.log('代理及其请求进程已停止。');
 }
 
+function configureProject(directory, enable) {
+  if (!directory || !path.isAbsolute(directory) || !fs.statSync(directory).isDirectory()) {
+    throw new Error('请输入已存在的项目文件夹的完整路径。');
+  }
+  const settingsDir = path.join(directory, '.claude');
+  const file = path.join(settingsDir, 'settings.local.json');
+  const original = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined;
+  const settings = JSON.parse((original ?? '{}').replace(/^\uFEFF/, ''));
+  const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (!object(settings) || (settings.hooks !== undefined && !object(settings.hooks))) throw new Error('已有 hooks 配置格式无效，请检查：' + file);
+  const groups = settings.hooks?.PreToolUse ?? [];
+  if (!Array.isArray(groups) || groups.some(g => !object(g) || !Array.isArray(g.hooks))) throw new Error('已有 PreToolUse 配置格式无效，请检查：' + file);
+  const handler = { type: 'command', command: path.join(root, 'runtime', 'node.exe'),
+    args: [path.join(root, 'clean', 'bash-receipts.cjs'), 'hook', '--portable'] };
+  const owned = h => h?.type === handler.type && h.command === handler.command &&
+    JSON.stringify(h.args) === JSON.stringify(handler.args);
+  const present = groups.some(g => g.matcher === 'Bash' && g.hooks.some(owned));
+  if (present === enable) { console.log(enable ? '此项目已启用本包的 Hook。' : '此项目没有本包的 Hook。'); return; }
+  settings.hooks ??= {};
+  settings.hooks.PreToolUse = enable ? [...groups, { matcher: 'Bash', hooks: [handler] }] :
+    groups.flatMap(g => {
+      if (g.matcher !== 'Bash' || !g.hooks.some(owned)) return [g];
+      const hooks = g.hooks.filter(h => !owned(h));
+      return hooks.length ? [{ ...g, hooks }] : [];
+    });
+  if (!settings.hooks.PreToolUse.length) delete settings.hooks.PreToolUse;
+  if (!Object.keys(settings.hooks).length) delete settings.hooks;
+  fs.mkdirSync(settingsDir, { recursive: true });
+  const serialized = JSON.stringify(settings, null, 2) + '\n';
+  if (original === undefined) fs.writeFileSync(file, serialized, { flag: 'wx', mode: 0o600 });
+  else {
+    const pending = file + '.' + crypto.randomUUID() + '.tmp';
+    try {
+      fs.writeFileSync(pending, serialized, { flag: 'wx', mode: 0o600 });
+      if (fs.readFileSync(file, 'utf8') !== original) throw new Error('设置文件已变更，请重试。');
+      fs.renameSync(pending, file);
+    } finally { fs.rmSync(pending, { force: true }); }
+  }
+  console.log((enable ? '已启用' : '已移除') + '本包的 Bash Hook：' + file);
+}
+
 async function main() {
   let command = process.argv[2];
+  let project = process.argv[3];
   if (!command) {
     const menu = createInterface({input: process.stdin, output: process.stdout});
     try {
-      console.log('Qoder 本地代理（Windows x64 便携版）\n1. 启动代理\n2. 查看连接信息\n3. 登录 Qoder 中国版\n4. 停止代理\n5. 查看运行状态\n0. 退出');
-      command = {'1':'start','2':'config','3':'login','4':'stop','5':'status','0':'exit'}[(await menu.question('请选择: ')).trim()];
+      console.log('Qoder 会话优化版（Windows x64）\n1. 启动优化代理\n2. 查看连接信息\n3. 登录 Qoder 中国版\n4. 停止优化代理\n5. 查看运行状态\n6. 为 Claude Desktop 项目启用 Bash Hook\n7. 从该项目移除本包的 Hook\n0. 退出');
+      command = {'1':'start','2':'config','3':'login','4':'stop','5':'status','6':'enable-hook','7':'disable-hook','0':'exit'}[(await menu.question('请选择: ')).trim()];
+      if (['enable-hook','disable-hook'].includes(command)) project = (await menu.question('请输入 Claude Desktop 打开的项目文件夹完整路径：')).trim().replace(/^"(.*)"$/, '$1');
     } finally { menu.close(); }
   }
   if (command === 'exit') return;
-  if (!['start', 'config', 'login', 'stop', 'status'].includes(command)) throw new Error('支持命令: start / config / login / stop / status');
+  if (['enable-hook','disable-hook'].includes(command)) return configureProject(project, command === 'enable-hook');
+  if (!['start', 'config', 'login', 'stop', 'status'].includes(command)) throw new Error('支持命令: start / config / login / stop / status / enable-hook / disable-hook');
   const config = loadConfig();
   if (command === 'config') connection(config);
   if (command === 'start') { await start(config); connection(config); }

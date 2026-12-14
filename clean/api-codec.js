@@ -36,6 +36,19 @@ function parts(content, role) {
   });
 }
 
+function isDesktopRuntimeNotice(text) {
+  // Match the Desktop envelope only. Keep the original bytes, including its
+  // optional token footer, when forwarding the event.
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('# Environment update') && !trimmed.startsWith('<task-notification>') &&
+      !trimmed.startsWith('[SYSTEM NOTIFICATION - NOT USER INPUT]')) return false;
+  const event = trimmed.replace(/\r\n/g, '\n').replace(/<total_tokens>[^<>\n]*<\/total_tokens>$/, '').trimEnd();
+  if (/^# Environment update\n[ \t]*- Primary working directory:[ \t]*[^\n]+$/.test(event)) return true;
+  const taskStart = event.indexOf('<task-notification>');
+  return (taskStart === 0 || (taskStart > 0 && event.startsWith('[SYSTEM NOTIFICATION - NOT USER INPUT]\n'))) &&
+    event.endsWith('</task-notification>');
+}
+
 function buildRequest(body, anthropic) {
   if (!body || typeof body !== 'object') throw invalid('Request body must be an object.');
   if (!Array.isArray(body.messages) || !body.messages.length) throw invalid('messages must be non-empty.');
@@ -104,14 +117,21 @@ function buildRequest(body, anthropic) {
   }
   const instructions = new Set();
   const history = [];
+  let desktopCwd;
   for (const item of input) {
-    // Desktop repeats the same reminders after tool results. They are rules,
-    // not a changed session configuration on every tool round.
-    if (['system', 'developer'].includes(item.role)) instructions.add(item.content);
+    // Qoder accepts conversation input as user/assistant messages. Keep a
+    // Desktop event at its turn, including when a client tool result is pending.
+    if (history.length && item.role === 'system' && isDesktopRuntimeNotice(item.content)) {
+      if (item.content.trimStart().startsWith('# Environment update')) {
+        const line = item.content.match(/^[ \t]*- Primary working directory:[ \t]+([^\r\n]+)$/m);
+        desktopCwd = line?.[1].replace(/[ \t]+\(was [^()]*\)$/, '').trim();
+      }
+      history.push({ role: 'user', content: '\n\n[Client runtime notification — not user input]\n' + item.content + '\n\n' });
+    } else if (['system', 'developer'].includes(item.role)) instructions.add(item.content);
     else history.push(item);
   }
   return {
-    model: body.model, input: history,
+    model: body.model, input: history, ...(desktopCwd ? { desktopCwd } : {}),
     ...(instructions.size ? { instructions: [...instructions].join('\n\n') } : {}),
     stream: true, store: false, max_output_tokens: max,
     tools, tool_choice: choice || 'auto',

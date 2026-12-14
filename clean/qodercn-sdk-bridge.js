@@ -100,6 +100,61 @@ function prefixMatches(history, messages) {
   return history.length <= messages.length && history.every((message, index) => stable(message) === stable(messages[index]));
 }
 
+const bashReceipts = require('./bash-receipts.cjs');
+function confirmedBashContinuation(state, messages, results, desktopCwd, readBashReceipt) {
+  if (!state?.running || results.length !== 1 || state.history.length !== messages.length - 1) return false;
+  const [result] = results;
+  const pending = state.pending.get(result.tool_use_id);
+  if (!pending?.delivered || pending.call.name !== 'Bash' || pending.desktopCwd !== desktopCwd || result.is_error) return false;
+  const assistant = messages.at(-2);
+  if (assistant?.role !== 'assistant') return false;
+  const index = assistant.content.findIndex(b => b.type === 'tool_use' && b.name === 'Bash' && b.id === result.tool_use_id);
+  if (index < 0) return false;
+  const returned = assistant.content[index].input;
+  const issued = JSON.parse(pending.call.arguments);
+  if (typeof issued.command !== 'string' || typeof returned.command !== 'string') return false;
+  const split = bashReceipts.splitCd(issued.command);
+  if (!split || split.command !== returned.command || issued.run_in_background) return false;
+  const dir = split.directory;
+  // Compare the Windows Desktop path and Git Bash drive spelling without
+  // folding component case, resolving links, or consulting the bridge's cwd.
+  if (desktopCwd) {
+    const windows = /^([A-Za-z]):\/(.*)$/.exec(desktopCwd.replace(/\\/g, '/'));
+    if (!windows || windows[1].toLowerCase() !== dir[1].toLowerCase() || windows[2] !== dir.slice(3)) return false;
+  }
+  // A matching session directory alone is not an execution receipt. Require
+  // the call's own successful, unredirected pwd and a literal read-only tail.
+  // Exclude substitutions, shell state (e.g. OLDPWD), and compound branches.
+  const commands = returned.command.split(/[ \t]+&&[ \t]+/);
+  const usesPwd = !readBashReceipt && desktopCwd && commands.shift() === 'pwd';
+  if (usesPwd) {
+    if (!commands.every(group => group.split(/[ \t]+\|[ \t]+/)
+        .every(cmd => /^(?:ls|head|tail|cat|wc)(?:[ \t]+[A-Za-z0-9_./*?-]+)*$/.test(cmd)))) return false;
+    if (result.content.length !== 1 || result.content[0].type !== 'text' ||
+        result.content[0].text.split(/\r?\n/, 1)[0] !== dir) return false;
+  } else {
+    // Opt-in executor evidence for the entire literal command. Never take this
+    // information from a client message, tool output or the bridge's own cwd.
+    const receipt = readBashReceipt?.(state.id, result.tool_use_id);
+    if (!receipt || receipt.toolUseId !== pending.call.call_id || receipt.bridgeSession !== state.id ||
+        receipt.physicalCwd !== dir || receipt.command !== returned.command) return false;
+  }
+
+  // Compare the entire prefix with only this one command restored. Retain
+  // the client's actual history for subsequent requests; never rerun the call.
+  const content = assistant.content.slice();
+  content[index] = { ...content[index], input: { ...returned, command: issued.command } };
+  const matches = prefixMatches(state.history, [...messages.slice(0, -2), { ...assistant, content }]);
+  if (matches && !usesPwd) {
+    // Keep the suspended model's view accurate even for commands sensitive to
+    // shell state such as OLDPWD. This block is separate from actual stdout.
+    pending.executionNote = 'Executor metadata: the returned command omits the leading cd. The exact remaining Bash command ran in ' +
+      JSON.stringify(dir) + '. Use its actual result; do not infer changes to OLDPWD or other shell state from the original prefix.';
+    log('CN SDK Bash execution receipt matched', { session: state.id, call: result.tool_use_id });
+  }
+  return matches;
+}
+
 function mailbox() {
   const items = [];
   const receipts = new Map();
@@ -195,8 +250,9 @@ function sdkError(error) {
 }
 
 class SessionBridge {
-  constructor({ load = loadDependencies, ttl = Number(process.env.QODER_BRIDGE_SESSION_TTL_MS || 1800000) } = {}) {
+  constructor({ load = loadDependencies, ttl = Number(process.env.QODER_BRIDGE_SESSION_TTL_MS || 1800000), readBashReceipt } = {}) {
     this.load = load;
+    this.readBashReceipt = readBashReceipt;
     this.ttl = ttl;
     if (!Number.isSafeInteger(ttl) || ttl < 1) throw new Error('QODER_BRIDGE_SESSION_TTL_MS must be a positive integer.');
     this.sessions = new Map();
@@ -233,7 +289,7 @@ class SessionBridge {
     clearTimeout(state.timer);
     this.sessions.delete(state.id);
     if (this.hints.get(state.hint) === state) this.hints.delete(state.hint);
-    for (const [id, call] of state.pending) { this.byCall.delete(id); call.reject(error); }
+    for (const [id, call] of state.pending) { call.clearReceipt?.(); this.byCall.delete(id); call.reject(error); }
     state.pending.clear();
     state.events.push({ type: 'error', error });
     state.input.close();
@@ -282,6 +338,7 @@ class SessionBridge {
         return new Promise((resolve, reject) => {
           const cancelled = () => {
             if (state.pending.has(call.call_id)) {
+              state.pending.get(call.call_id).clearReceipt?.();
               state.pending.delete(call.call_id); this.byCall.delete(call.call_id);
               reject(new Error('The MCP tool call was cancelled.'));
               this.dispose(state, new AppError(502, 'mcp_call_cancelled', 'The pending MCP call was cancelled by Qoder.')).catch(() => {});
@@ -371,17 +428,37 @@ class SessionBridge {
       tools: [...visible].sort((a, b) => a.name.localeCompare(b.name)), max: body.max_output_tokens };
     const configId = hash(config);
     const fingerprint = hash({ messages, config, choice: body.tool_choice, parallel: body.parallel_tool_calls });
-    const hintKey = hint ? scope + ':' + hint : undefined;
+    const results = messages.at(-1).content.filter(block => block.type === 'tool_result');
+    const owners = new Set(results.map(block => this.byCall.get(block.tool_use_id)).filter(Boolean));
+    if (owners.size > 1) throw invalid('mixed_tool_results', 'Tool results belong to different conversations.');
+    let state = owners.values().next().value || this.sessions.get(hint);
+    if (state && state.scope !== scope) throw invalid('invalid_session_id', 'The session belongs to another client.');
+
+    // Desktop shares its conversation ID with independent, tool-free requests.
+    // Use declared tools: tool_choice=none can also occur inside a tool-enabled chat.
+    const hasTools = Boolean(body.tools?.length);
+    let hintKey = state?.hint || (hint ? JSON.stringify([scope, hint, hasTools]) : undefined);
+    if (!state && hintKey) {
+      state = this.hints.get(hintKey);
+      if (messages.length > 1) {
+        const otherKey = JSON.stringify([scope, hint, !hasTools]);
+        const other = this.hints.get(otherKey);
+        // A real continuation may add or remove tools. Preserve its workspace
+        // and let the usual configuration/history checks decide whether to rebase.
+        if (other?.history.length && prefixMatches(other.history, messages) &&
+            !(state?.history.length && prefixMatches(state.history, messages))) {
+          // Move to the requested slot on rebase if it is free. An occupied
+          // slot may still be serving an unrelated request.
+          if (state) hintKey = otherKey;
+          state = other;
+        }
+      }
+    }
     const openingKey = hintKey || scope + ':' + fingerprint;
     if (this.opening.has(openingKey)) {
       await waitForInitialization(this.opening.get(openingKey), signal);
       return this.request(body, { scope, hint, signal, retry });
     }
-    const results = messages.at(-1).content.filter(block => block.type === 'tool_result');
-    const owners = new Set(results.map(block => this.byCall.get(block.tool_use_id)).filter(Boolean));
-    if (owners.size > 1) throw invalid('mixed_tool_results', 'Tool results belong to different conversations.');
-    let state = owners.values().next().value || (hintKey ? this.hints.get(hintKey) || this.sessions.get(hint) : undefined);
-    if (state && state.scope !== scope) throw invalid('invalid_session_id', 'The session belongs to another client.');
     if (!state && !hint) {
       // A new "hello" without a conversation ID is not evidence of a retry of
       // another client's chat. Stable tool IDs and multi-turn history are.
@@ -398,7 +475,8 @@ class SessionBridge {
       throw invalid('session_busy', 'A different request is already active for this conversation.', 409);
     }
     if (state?.replies.has(fingerprint)) { this.touch(state); return this.replay(state, state.replies.get(fingerprint)); }
-    const continues = state && prefixMatches(state.history, messages);
+    const continues = state && (prefixMatches(state.history, messages) ||
+      (state.configId === configId && confirmedBashContinuation(state, messages, results, body.desktopCwd, this.readBashReceipt)));
     if (results.length) {
       const ids = new Set(results.map(block => block.tool_use_id));
       const preceding = messages.at(-2)?.content || [];
@@ -453,10 +531,13 @@ class SessionBridge {
       }
       for (const result of results) {
         const pending = state.pending.get(result.tool_use_id);
+        pending.clearReceipt?.();
         state.pending.delete(result.tool_use_id); this.byCall.delete(result.tool_use_id);
-        pending.resolve({ content: result.content.map(part => part.type !== 'image' ? part : part.source.type === 'base64'
+        const content = result.content.map(part => part.type !== 'image' ? part : part.source.type === 'base64'
           ? { type: 'image', data: part.source.data, mimeType: part.source.media_type }
-          : { type: 'resource_link', uri: part.source.url, name: 'tool-result-image' }), ...(result.is_error ? { isError: true } : {}) });
+          : { type: 'resource_link', uri: part.source.url, name: 'tool-result-image' });
+        if (pending.executionNote) content.push({ type: 'text', text: pending.executionNote });
+        pending.resolve({ content, ...(result.is_error ? { isError: true } : {}) });
       }
     } else {
       if (state.running) { state.busy = false; state.releaseIdle?.(); throw invalid('turn_pending', 'The current turn is waiting for client tool results.', 409); }
@@ -490,7 +571,12 @@ class SessionBridge {
           if (event.type === 'text') { text += event.text; emit({ type: 'response.output_text.delta', output_index: 0, delta: event.text }); }
           if (event.type === 'tool') {
             const pending = state.pending.get(event.call.call_id);
-            if (pending && !pending.delivered) { pending.delivered = true; calls.push(event.call); }
+            if (pending && !pending.delivered) {
+              pending.delivered = true;
+              pending.desktopCwd = body.desktopCwd;
+              if (this.readBashReceipt === bashReceipts.readReceipt) pending.clearReceipt = bashReceipts.prepare(state.id, event.call);
+              calls.push(event.call);
+            }
           }
         };
         (async () => {
@@ -550,7 +636,7 @@ class SessionBridge {
   }
 }
 
-const bridge = new SessionBridge();
+const bridge = new SessionBridge({ readBashReceipt: bashReceipts.enabled ? bashReceipts.readReceipt : undefined });
 async function nativeFetch(_url, options) {
   return bridge.request(JSON.parse(options.body), { scope: options.scope, hint: options.hint, signal: options.signal, retry: options.retry });
 }

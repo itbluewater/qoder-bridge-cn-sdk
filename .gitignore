@@ -12,3 +12,6 @@ usage.json
 __pycache__/
 .codebase-memory/
 .qoder/
+.claude/
+credentials.json
+.credentials.json
