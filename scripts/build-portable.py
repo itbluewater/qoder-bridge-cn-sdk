@@ -40,7 +40,13 @@ def main():
         manifest = {
             'platform': 'Windows x64',
             'transport': 'qodercn-sdk-mcp',
+            'version': json.loads((root / 'package.json').read_text(encoding='utf-8'))['version'],
             'qoderSdkCn': json.loads(sdk.read_text(encoding='utf-8'))['version'],
+            'sourceSha256': {
+                file.relative_to(stage).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest()
+                for file in sorted(stage.rglob('*'))
+                if file.is_file() and file.relative_to(stage).parts[0] not in ['node_modules', 'runtime']
+            },
             'runtimeSha256': {
                 name: hashlib.file_digest((runtime / name).open('rb'), 'sha256').hexdigest()
                 for name in ['node.exe', 'qoderclicn.exe']

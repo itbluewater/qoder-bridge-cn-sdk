@@ -9,6 +9,7 @@ const { AppError, apiError } = require('./errors');
 const { apiKeyGuard } = require('./auth');
 const { serve } = require('./api-codec');
 const { log } = require('./logger');
+const arcCredits = require('./arc-credits');
 const { redactString } = require('./redact');
 const { resolveModelRoute } = require('./models');
 const { getCliBackend, getCliEnvironment } = require('./qodercn-cli');
@@ -305,10 +306,12 @@ class SessionBridge {
     return state.closing;
   }
 
-  async create(body, messages, config, scope, hint, directory) {
+  async create(body, messages, config, scope, hint, directory, usageSessionId) {
     const runtime = await this.runtime();
     const state = { id: randomUUID(), scope, hint, config, configId: hash(config), history: [], pending: new Map(), replies: new Map(), usageByMessage: new Map(), reportedUsage: {}, input: mailbox(), events: mailbox(),
       abort: new AbortController(), busy: true, initializing: true, running: false, closed: false, directory: directory || fs.mkdtempSync(path.join(os.tmpdir(), 'qoder-api-')) };
+    state.arcCreditMarker = arcCredits.markerOf(messages);
+    state.arcUsageSessionId = usageSessionId; // ARC automatic credit attribution
     state.idle = new Promise(resolve => { state.releaseIdle = resolve; });
     this.sessions.set(state.id, state);
     if (hint) this.hints.set(hint, state);
@@ -400,6 +403,10 @@ class SessionBridge {
         emitted = text;
         if (record.message?.usage) state.usageByMessage.set(record.message.id || record.uuid, record.message.usage);
       } else if (record.type === 'result') {
+        try {
+          arcCredits.record(state.id, state.arcCreditMarker, record, state.config.model);
+          arcCredits.recordUsage(state.id, state.arcUsageSessionId, record, state.config.model);
+        } catch (error) { log('ARC credits receipt failed', { message: redactString(error.message) }); }
         if (record.is_error || String(record.subtype).startsWith('error')) throw new Error(record.error_message || record.errors?.join('; ') || 'Qoder could not complete this turn.');
         if (state.pending.size) throw new Error('Qoder finished while client tool results were still pending.');
         state.running = false;
@@ -411,9 +418,13 @@ class SessionBridge {
     if (!state.closed) throw new Error('Qoder SDK closed the conversation unexpectedly.');
   }
 
-  async request(body, { scope = 'default', hint, signal, retry = false } = {}) {
+  async request(body, { scope = 'default', hint, signal, retry = false, usageSessionId } = {}) {
+    const requestScope = scope;
+    if (usageSessionId) scope += ':dsh:' + usageSessionId;
     if (signal?.aborted) throw new AppError(499, 'request_cancelled', 'Request was cancelled.');
     const messages = conversation(body.input);
+    const creditMarker = arcCredits.markerOf(messages);
+    if (creditMarker) scope += ':arc:' + creditMarker.id + ':' + creditMarker.mode;
     if (messages.at(-1)?.role !== 'user') throw invalid('invalid_messages', 'The conversation must end with user input or tool results.');
     const route = resolveModelRoute(body.model);
     const model = route.cliModel === 'auto' && route.baseModelId && !['auto', 'qoder-cn'].includes(route.baseModelId) ? route.baseModelId : route.cliModel;
@@ -457,7 +468,7 @@ class SessionBridge {
     const openingKey = hintKey || scope + ':' + fingerprint;
     if (this.opening.has(openingKey)) {
       await waitForInitialization(this.opening.get(openingKey), signal);
-      return this.request(body, { scope, hint, signal, retry });
+      return this.request(body, { scope: requestScope, hint, signal, retry, usageSessionId });
     }
     if (!state && !hint) {
       // A new "hello" without a conversation ID is not evidence of a retry of
@@ -470,7 +481,7 @@ class SessionBridge {
     if (state?.busy) {
       if (state.initializing || state.activeFingerprint === fingerprint) {
         await waitForInitialization(state.idle, signal);
-        return this.request(body, { scope, hint, signal, retry });
+        return this.request(body, { scope: requestScope, hint, signal, retry, usageSessionId });
       }
       throw invalid('session_busy', 'A different request is already active for this conversation.', 409);
     }
@@ -507,7 +518,7 @@ class SessionBridge {
             configuration_changed: previous.configId !== configId, tools_changed: hash(previous.config.tools) !== hash(config.tools) });
           await this.dispose(previous, undefined, true);
         }
-        return this.create(body, messages, config, scope, hintKey, previous?.directory);
+        return this.create(body, messages, config, scope, hintKey, previous?.directory, usageSessionId);
       })();
       this.opening.set(openingKey, opening);
       try { state = await opening; }
@@ -638,7 +649,7 @@ class SessionBridge {
 
 const bridge = new SessionBridge({ readBashReceipt: bashReceipts.enabled ? bashReceipts.readReceipt : undefined });
 async function nativeFetch(_url, options) {
-  return bridge.request(JSON.parse(options.body), { scope: options.scope, hint: options.hint, signal: options.signal, retry: options.retry });
+  return bridge.request(JSON.parse(options.body), { scope: options.scope, hint: options.hint, signal: options.signal, retry: options.retry, usageSessionId: options.usageSessionId });
 }
 
 async function middleware(req, res, next) {
@@ -649,9 +660,10 @@ async function middleware(req, res, next) {
   apiKeyGuard(req, res, async () => {
     try {
       const hint = sessionHint(req);
+      const usageSessionId = arcCredits.sessionOf(req);
       const scope = (anthropic ? 'anthropic:' : 'openai:') + hash(req.get?.('user-agent') || 'unknown');
       const retry = Number(req.get?.('x-stainless-retry-count') || 0) > 0;
-      await serve(req, res, anthropic, (url, options) => nativeFetch(url, { ...options, scope, hint, retry }));
+      await serve(req, res, anthropic, (url, options) => nativeFetch(url, { ...options, scope, hint, retry, usageSessionId }));
     } catch (error) {
       error = sdkError(error);
       log('CN SDK request failed', { code: error.code, status: error.status, message: redactString(error.message) });

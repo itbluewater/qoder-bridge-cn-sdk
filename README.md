@@ -30,6 +30,7 @@
 | `clean/api-codec.js` | Anthropic/OpenAI 请求、响应、流式格式和本地 Token 估算 |
 | `clean/qodercn-sdk-bridge.js` | 唯一的模型推理链路，管理 SDK 会话与 MCP 工具结果 |
 | `clean/bash-receipts.cjs` | Claude 项目 Bash Hook，采集并核对本地执行记录 |
+| `clean/arc-credits.js` | 按客户端会话保存官方累计积分用量和对照记录 |
 | `clean/qodercn-cli.js` | 共享中国版 CLI 路径和环境，执行 `--list-models` 读取模型目录 |
 
 聊天和工具请求统一经过 `api-codec.js → qodercn-sdk-bridge.js → 中国版 SDK/CLI`。工具由客户端执行；模型目录发现不参与推理。`auth.js`、`errors.js`、`models.js`、`usage.js` 等提供共用功能。
@@ -122,6 +123,10 @@ python scripts/build-portable.py --runtime-dir .\runtime
 | `QODER_BRIDGE_SESSION_TTL_MS` | `1800000` | 空闲会话保留时间 |
 
 日志位于 `data/proxy.log` 和 `data/error.log`。`data/config.json` 包含本地密钥，不要提交或分享。手动运行 `clean/server.js` 时可参考 `.env.example`；推荐使用 `tool.cjs` 管理启动。
+
+请求可通过 `X-ARC-Session` 关联客户端会话。官方 SDK 返回的累计积分写入 `data/arc-usage/`，以最新快照计数。用于对照的积分记录位于 `data/arc-credits/`。这些运行数据只保存在本机。
+
+后续开发和打包统一从本源码仓库进行。便携包内的 `versions.json` 记录版本、源码文件及运行时校验值，可据此核对安装内容。
 
 ## 验证
 
