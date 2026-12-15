@@ -7,4 +7,4 @@ if not exist "%~dp0runtime\node.exe" (
   exit /b 1
 )
 "%~dp0runtime\node.exe" "%~dp0tool.cjs" %*
-if "%~1"=="" pause
+exit /b %errorlevel%

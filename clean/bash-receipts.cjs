@@ -15,6 +15,34 @@ function splitCd(issued) {
       match[1].slice(3).split('/').some(part => !part || part === '.' || part === '..')) return;
   return { directory: match[1], command: issued.slice(match[0].length) };
 }
+
+function restoreInput({ issued, returned, desktopCwd, result, sessionId, readReceipt }) {
+  const split = splitCd(issued.command);
+  if (!split || split.command !== returned.command || issued.run_in_background) return;
+  const { directory, command } = split;
+  if (desktopCwd) {
+    const windows = /^([A-Za-z]):\/(.*)$/.exec(desktopCwd.replace(/\\/g, '/'));
+    if (!windows || windows[1].toLowerCase() !== directory[1].toLowerCase() || windows[2] !== directory.slice(3)) return;
+  }
+
+  const receipt = readReceipt?.(sessionId, result.tool_use_id);
+  const input = { ...returned, command: issued.command };
+  if (receipt != null) {
+    if (receipt.toolUseId !== result.tool_use_id || receipt.bridgeSession !== sessionId ||
+        receipt.physicalCwd !== directory || receipt.command !== command) return;
+    return { input, executionNote: 'Executor metadata: the returned command omits the leading cd. The exact remaining Bash command ran in ' +
+      JSON.stringify(directory) + '. Use its actual result; do not infer changes to OLDPWD or other shell state from the original prefix.' };
+  }
+
+  // Without an executor receipt, require the command itself to report its cwd
+  // before a literal read-only suffix. The session directory alone proves nothing.
+  const commands = command.split(/[ \t]+&&[ \t]+/);
+  if (!desktopCwd || commands.shift() !== 'pwd' || !commands.every(group => group.split(/[ \t]+\|[ \t]+/)
+      .every(cmd => /^(?:ls|head|tail|cat|wc)(?:[ \t]+[A-Za-z0-9_./*?-]+)*$/.test(cmd)))) return;
+  if (result.content.length !== 1 || result.content[0].type !== 'text' ||
+      result.content[0].text.split(/\r?\n/, 1)[0] !== directory) return;
+  return { input };
+}
 function file(id, suffix) {
   if (!enabled || !/^call_[0-9a-f-]{36}$/.test(id)) throw new Error('Invalid local receipt');
   return path.join(root, id + suffix);
@@ -75,4 +103,4 @@ if (require.main === module) {
     } else if (process.argv[2] === 'record') record(process.argv[3]);
   } catch { /* The original operation can proceed without a usable receipt. */ }
 }
-module.exports = { enabled, prepare, splitCd, readReceipt: (_session, id) => read(id, '.json') };
+module.exports = { enabled, prepare, restoreInput, splitCd, readReceipt: (_session, id) => read(id, '.json') };

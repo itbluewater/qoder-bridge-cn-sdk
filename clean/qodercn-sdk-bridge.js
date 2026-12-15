@@ -8,6 +8,7 @@ const { setImmediate: nextTick } = require('node:timers/promises');
 const { AppError, apiError } = require('./errors');
 const { apiKeyGuard } = require('./auth');
 const { serve } = require('./api-codec');
+const { readClientHints } = require('./client-hints');
 const { log } = require('./logger');
 const arcCredits = require('./arc-credits');
 const { redactString } = require('./redact');
@@ -102,55 +103,33 @@ function prefixMatches(history, messages) {
 }
 
 const bashReceipts = require('./bash-receipts.cjs');
-function confirmedBashContinuation(state, messages, results, desktopCwd, readBashReceipt) {
+// Special handling is keyed by the issued tool's exact name. Every other
+// tool uses the standard path, including DeepSeek Harness's ops_bash.
+const toolAdapters = new Map([['Bash', bashReceipts]]);
+function confirmedToolContinuation(state, messages, results, desktopCwd, readBashReceipt) {
   if (!state?.running || results.length !== 1 || state.history.length !== messages.length - 1) return false;
   const [result] = results;
   const pending = state.pending.get(result.tool_use_id);
-  if (!pending?.delivered || pending.call.name !== 'Bash' || pending.desktopCwd !== desktopCwd || result.is_error) return false;
+  if (!pending?.delivered || pending.desktopCwd !== desktopCwd || result.is_error) return false;
+  const adapter = toolAdapters.get(pending.call.name);
+  if (!adapter) return false;
   const assistant = messages.at(-2);
   if (assistant?.role !== 'assistant') return false;
-  const index = assistant.content.findIndex(b => b.type === 'tool_use' && b.name === 'Bash' && b.id === result.tool_use_id);
+  const index = assistant.content.findIndex(b => b.type === 'tool_use' && b.name === pending.call.name && b.id === result.tool_use_id);
   if (index < 0) return false;
-  const returned = assistant.content[index].input;
-  const issued = JSON.parse(pending.call.arguments);
-  if (typeof issued.command !== 'string' || typeof returned.command !== 'string') return false;
-  const split = bashReceipts.splitCd(issued.command);
-  if (!split || split.command !== returned.command || issued.run_in_background) return false;
-  const dir = split.directory;
-  // Compare the Windows Desktop path and Git Bash drive spelling without
-  // folding component case, resolving links, or consulting the bridge's cwd.
-  if (desktopCwd) {
-    const windows = /^([A-Za-z]):\/(.*)$/.exec(desktopCwd.replace(/\\/g, '/'));
-    if (!windows || windows[1].toLowerCase() !== dir[1].toLowerCase() || windows[2] !== dir.slice(3)) return false;
-  }
-  // A matching session directory alone is not an execution receipt. Require
-  // the call's own successful, unredirected pwd and a literal read-only tail.
-  // Exclude substitutions, shell state (e.g. OLDPWD), and compound branches.
-  const commands = returned.command.split(/[ \t]+&&[ \t]+/);
-  const usesPwd = !readBashReceipt && desktopCwd && commands.shift() === 'pwd';
-  if (usesPwd) {
-    if (!commands.every(group => group.split(/[ \t]+\|[ \t]+/)
-        .every(cmd => /^(?:ls|head|tail|cat|wc)(?:[ \t]+[A-Za-z0-9_./*?-]+)*$/.test(cmd)))) return false;
-    if (result.content.length !== 1 || result.content[0].type !== 'text' ||
-        result.content[0].text.split(/\r?\n/, 1)[0] !== dir) return false;
-  } else {
-    // Opt-in executor evidence for the entire literal command. Never take this
-    // information from a client message, tool output or the bridge's own cwd.
-    const receipt = readBashReceipt?.(state.id, result.tool_use_id);
-    if (!receipt || receipt.toolUseId !== pending.call.call_id || receipt.bridgeSession !== state.id ||
-        receipt.physicalCwd !== dir || receipt.command !== returned.command) return false;
-  }
+  const restored = adapter.restoreInput({
+    issued: JSON.parse(pending.call.arguments), returned: assistant.content[index].input,
+    desktopCwd, result, sessionId: state.id, readReceipt: readBashReceipt,
+  });
+  if (!restored) return false;
 
-  // Compare the entire prefix with only this one command restored. Retain
-  // the client's actual history for subsequent requests; never rerun the call.
+  // Check the full prefix with the single confirmed rewrite restored. Keep
+  // the client's actual history when resuming, and never run the tool again.
   const content = assistant.content.slice();
-  content[index] = { ...content[index], input: { ...returned, command: issued.command } };
+  content[index] = { ...content[index], input: restored.input };
   const matches = prefixMatches(state.history, [...messages.slice(0, -2), { ...assistant, content }]);
-  if (matches && !usesPwd) {
-    // Keep the suspended model's view accurate even for commands sensitive to
-    // shell state such as OLDPWD. This block is separate from actual stdout.
-    pending.executionNote = 'Executor metadata: the returned command omits the leading cd. The exact remaining Bash command ran in ' +
-      JSON.stringify(dir) + '. Use its actual result; do not infer changes to OLDPWD or other shell state from the original prefix.';
+  if (matches && restored.executionNote) {
+    pending.executionNote = restored.executionNote;
     log('CN SDK Bash execution receipt matched', { session: state.id, call: result.tool_use_id });
   }
   return matches;
@@ -233,14 +212,14 @@ function transcriptStore(sessionId, messages, model) {
   };
 }
 
-function sessionHint(req) {
-  let hint = req.get?.('X-Qoder-Bridge-Session') || req.get?.('X-Session-Affinity') || req.get?.('Session-ID') || req.body.session_id;
-  const user = req.body.metadata?.user_id;
-  if (!hint && typeof user === 'string') {
-    try { hint = JSON.parse(user)?.session_id; } catch { hint = /(?:^|_)session_([0-9a-f-]{36})$/i.exec(user)?.[1]; }
-  }
+function sessionHint(req, client) {
+  const bridgeSession = req.get('X-Qoder-Bridge-Session');
+  let hint = bridgeSession || req.get('X-Session-Affinity') || req.get('Session-ID') || req.body.session_id;
+  if (!hint) hint = client.sessionId ?? (client.metadataSessionId === undefined ? hint : client.metadataSessionId);
   if (hint !== undefined && (typeof hint !== 'string' || !hint || hint.length > 512 || /[\x00-\x1f]/.test(hint))) throw invalid('invalid_session_id', 'Invalid conversation identifier.');
-  return hint;
+  // Keep auxiliary requests and subagents out of the main session even when
+  // their tools match. An explicit bridge-issued session remains authoritative.
+  return hint && client.lane && !bridgeSession ? hash([client.kind, hint, client.lane]) : hint;
 }
 
 function sdkError(error) {
@@ -487,7 +466,7 @@ class SessionBridge {
     }
     if (state?.replies.has(fingerprint)) { this.touch(state); return this.replay(state, state.replies.get(fingerprint)); }
     const continues = state && (prefixMatches(state.history, messages) ||
-      (state.configId === configId && confirmedBashContinuation(state, messages, results, body.desktopCwd, this.readBashReceipt)));
+      (state.configId === configId && confirmedToolContinuation(state, messages, results, body.desktopCwd, this.readBashReceipt)));
     if (results.length) {
       const ids = new Set(results.map(block => block.tool_use_id));
       const preceding = messages.at(-2)?.content || [];
@@ -585,7 +564,9 @@ class SessionBridge {
             if (pending && !pending.delivered) {
               pending.delivered = true;
               pending.desktopCwd = body.desktopCwd;
-              if (this.readBashReceipt === bashReceipts.readReceipt) pending.clearReceipt = bashReceipts.prepare(state.id, event.call);
+              if (this.readBashReceipt === bashReceipts.readReceipt) {
+                pending.clearReceipt = toolAdapters.get(event.call.name)?.prepare(state.id, event.call);
+              }
               calls.push(event.call);
             }
           }
@@ -659,7 +640,7 @@ async function middleware(req, res, next) {
   if (req.method !== 'POST' || (!anthropic && !chat)) return next();
   apiKeyGuard(req, res, async () => {
     try {
-      const hint = sessionHint(req);
+      const hint = sessionHint(req, readClientHints(req));
       const usageSessionId = arcCredits.sessionOf(req);
       const scope = (anthropic ? 'anthropic:' : 'openai:') + hash(req.get?.('user-agent') || 'unknown');
       const retry = Number(req.get?.('x-stainless-retry-count') || 0) > 0;

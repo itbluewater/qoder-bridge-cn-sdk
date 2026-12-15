@@ -68,7 +68,7 @@ async function start(config) {
   const net = require('node:net');
   await new Promise((resolve, reject) => {
     const probe = net.createServer();
-    probe.once('error', () => reject(new Error(`端口 ${config.port} 已被占用。请为优化版在 data/config.json 中选择另一个空闲端口。`)));
+    probe.once('error', () => reject(new Error(`端口 ${config.port} 已被占用。请在 data/config.json 中选择另一个空闲端口。`)));
     probe.listen(config.port, '127.0.0.1', () => probe.close(resolve));
   });
   for (const file of [serverPath, cliPath]) if (!fs.existsSync(file)) throw new Error('缺少运行文件: ' + file);
@@ -151,17 +151,7 @@ function configureProject(directory, enable) {
   console.log((enable ? '已启用' : '已移除') + '本包的 Bash Hook：' + file);
 }
 
-async function main() {
-  let command = process.argv[2];
-  let project = process.argv[3];
-  if (!command) {
-    const menu = createInterface({input: process.stdin, output: process.stdout});
-    try {
-      console.log('Qoder 会话优化版（Windows x64）\n1. 启动优化代理\n2. 查看连接信息\n3. 登录 Qoder 中国版\n4. 停止优化代理\n5. 查看运行状态\n6. 为 Claude Desktop 项目启用 Bash Hook\n7. 从该项目移除本包的 Hook\n0. 退出');
-      command = {'1':'start','2':'config','3':'login','4':'stop','5':'status','6':'enable-hook','7':'disable-hook','0':'exit'}[(await menu.question('请选择: ')).trim()];
-      if (['enable-hook','disable-hook'].includes(command)) project = (await menu.question('请输入 Claude Desktop 打开的项目文件夹完整路径：')).trim().replace(/^"(.*)"$/, '$1');
-    } finally { menu.close(); }
-  }
+async function runCommand(command, project) {
   if (command === 'exit') return;
   if (['enable-hook','disable-hook'].includes(command)) return configureProject(project, command === 'enable-hook');
   if (!['start', 'config', 'login', 'stop', 'status'].includes(command)) throw new Error('支持命令: start / config / login / stop / status / enable-hook / disable-hook');
@@ -174,8 +164,41 @@ async function main() {
     console.log('使用 Qoder 官方 CLI 登录你自己的账号；账号凭据保存在当前 Windows 用户目录。');
     const login = spawnSync(cliPath, ['login'], {cwd: root, stdio: 'inherit'});
     if (login.error) throw login.error;
-    process.exitCode = login.status ?? 1;
+    return login.status ?? 1;
   }
+}
+
+async function main() {
+  const [command, project] = process.argv.slice(2);
+  if (command) {
+    process.exitCode = (await runCommand(command, project)) ?? 0;
+    return;
+  }
+
+  const commands = ['exit', 'start', 'config', 'login', 'stop', 'status'];
+  const menu = createInterface({ input: process.stdin, output: process.stdout, terminal: false, prompt: '请选择: ' });
+  const showMenu = () => {
+    console.log('\nQoderBridge（Windows x64）\n1. 启动代理\n2. 查看连接信息\n3. 登录 Qoder 中国版\n4. 停止代理\n5. 查看运行状态\n0. 退出');
+    menu.prompt();
+  };
+  try {
+    showMenu();
+    for await (const line of menu) {
+      const choice = line.trim();
+      if (choice === '0') break;
+      if (!/^[1-5]$/.test(choice)) {
+        console.error('请输入 0 到 5。');
+      } else {
+        // The login subprocess may need the console while the menu waits.
+        menu.pause();
+        try {
+          const exitCode = await runCommand(commands[Number(choice)]);
+          if (exitCode) console.error('登录未完成，退出代码 ' + exitCode + '。');
+        } catch (error) { console.error('错误: ' + error.message); }
+      }
+      showMenu();
+    }
+  } finally { menu.close(); }
 }
 
 module.exports = {loadConfig, machineId, managedPid};

@@ -22,12 +22,12 @@ def main():
         parser.error('Run npm ci --ignore-scripts before packaging.')
     dist = root / 'dist'
     dist.mkdir(exist_ok=True)
-    archive = dist / 'QoderBridge-CN-SDK-SessionOptimized-Windows-x64.zip'
+    archive = dist / 'QoderBridge-Windows-x64.zip'
     with tempfile.TemporaryDirectory(prefix='qoder-build-', dir=dist) as temporary:
         temporary = Path(temporary).resolve()
         if temporary.parent != dist.resolve():
             raise RuntimeError('Build directory must remain inside dist.')
-        stage = temporary / 'QoderBridge-SessionOptimized'
+        stage = temporary / 'QoderBridge'
         stage.mkdir()
         for folder in ['clean', 'public', 'node_modules', 'test', 'test-support', 'licenses']:
             shutil.copytree(root / folder, stage / folder)

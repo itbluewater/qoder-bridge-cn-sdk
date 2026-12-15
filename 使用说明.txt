@@ -1,12 +1,13 @@
-﻿Qoder 会话优化版 · Windows x64
+﻿QoderBridge · Windows x64
 
-1. 将整个 QoderBridge-SessionOptimized 文件夹解压到本机个人账号下的固定位置，例如 %LOCALAPPDATA%\QoderBridge-SessionOptimized；与原代理及工作项目分开放置。包中包含 Node 和中国版 Qoder CLI。
+1. 将整个 QoderBridge 文件夹解压到本机个人账号下的固定位置，例如 %LOCALAPPDATA%\QoderBridge。包中包含 Node 和中国版 Qoder CLI。
 2. 打开 QoderBridge.cmd。其他电脑请先用菜单 3 登录自己的 Qoder 中国版账号。本机已有有效登录可直接选 1。菜单 2 显示地址及这次解压独有的 API Key。默认监听 127.0.0.1:18964。代理在后台运行。
-3. 再打开菜单，选 6，输入准备用 Claude Desktop 打开的实际项目根目录。工具会合并该项目的 .claude/settings.local.json，添加本包的 PreToolUse → Bash Hook。每个试用项目做一次。已有设置须为有效 JSON。若项目在 Git 中，请将这个带本机绝对路径的个人设置文件留在本机。
-4. CC Switch → Claude Desktop → 路由：复制已有 Qoder Local 供应商，命名为 Qoder 会话优化版。上游 API 格式选 Anthropic Messages，地址 http://127.0.0.1:18964，密钥用菜单 2 的值。保留原有模型映射，将路由切到新供应商。
-5. 在 Claude Desktop 的 Code 本地模式中，为刚才的项目新建会话；若出现工作区信任或 Hook 确认，请核对路径后确认。组织策略限制 Hook 时可在 Claude Code 的 /hooks 检查是否已加载。正常的工具权限审批继续生效。
-6. 查看是否命中：让模型通过 Bash 执行 cd 加项目绝对目录再读取一个存在的文件。当前识别的前缀形如 cd /e/Project && …，使用不带引号、空格的 Git Bash 绝对路径。客户端回传删去 cd、其他条件也匹配时，包里的 data/proxy.log 会出现 CN SDK Bash execution receipt matched。普通聊天或命令原样回传时没有这条日志也属正常。
+3. 在 CC Switch 对应的客户端入口添加供应商。Anthropic Messages 的地址为 http://127.0.0.1:18964，OpenAI Chat Completions 的地址为 http://127.0.0.1:18964/v1。密钥用菜单 2 的值，端口以菜单显示为准。
+4. 打开 Claude Desktop 或 DeepSeek Harness，选择已配置的模型，即可开始对话。
+
+菜单每次操作结束后会再次显示，输入 0 退出窗口。
+代理自动识别客户端标记并处理工具结果。需要为某个 Claude Desktop 项目单独启用 Bash 执行记录时，请参阅 README.md。
 
 结束试用
-在 CC Switch 切回原 Qoder Local 路由。菜单 7 可移除这个项目里由本包添加的 Hook，菜单 4 停止优化版进程。若要移动解压目录，先移除项目 Hook、停止优化版，移动后再启动，并在新的位置重新启用 Hook。
+在 CC Switch 切回原 Qoder Local 路由。菜单 4 停止代理。
 分发给其他用户时请使用原始 ZIP。运行后生成的 data 文件夹含本机密钥、日志和临时执行记录。

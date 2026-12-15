@@ -77,21 +77,25 @@ node tool.cjs stop
 
 在 **Claude Desktop** 或 **DeepSeek Harness** 对应的供应商入口配置；Claude Code 是另一个独立入口。
 
+代理自动读取官方客户端标记。Claude Desktop 使用 `cc_entrypoint`，并可用 Claude Code 的会话、子代理和请求类型标记来隔离辅助调用。DeepSeek Harness 使用其官方 `User-Agent` 或会话请求头，有压缩标记时将压缩请求与主对话隔离。标记缺失或冲突时使用通用会话处理。 [Claude Code 网关协议](https://code.claude.com/docs/en/llm-gateway-protocol) · [DeepSeek Harness 请求字段](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/deepseek-llm-api-wire-extensions.md)
+
 默认只监听 `127.0.0.1`。本程序不修改 CC Switch 或桌面客户端的配置。
 
-## Claude Desktop 启用 Bash 执行记录
+## 可选的 Claude Desktop Bash 复用优化
 
-辅助请求隔离和运行环境通知处理在启动后生效。Bash 执行记录还需要在每个实际项目中安装 Hook：
+代理按请求格式选择 API 转换，并用工具名和调用 ID 匹配客户端结果。`Bash` 的执行目录确认使用专用适配逻辑，DeepSeek Harness 的 `ops_bash` 及常规工具走标准工具回传。Claude Desktop 回传的 `Bash` 命令省略 `cd` 时，代理只在能够确认实际执行目录并匹配原会话历史时复用会话，其余情况按回传历史恢复后继续。
+
+如果需要为特定项目提供 Bash 执行记录，在便携包目录运行以下命令：
 
 ```powershell
-node tool.cjs enable-hook E:\Projects\Demo
+.\QoderBridge.cmd enable-hook E:\Projects\Demo
 ```
 
-将示例路径换成项目根目录。便携版可选择菜单 **6** 输入目录。工具会合并该项目的 `.claude/settings.local.json`，添加 `PreToolUse → Bash` Hook，然后在 Claude Desktop 的 Code 本地模式中打开该项目并新建会话。正常的工具权限审批继续生效。
+将示例路径换成项目根目录。工具会合并该项目的 `.claude/settings.local.json`，添加 `PreToolUse → Bash` Hook。随后在 Claude Desktop 的 Code 本地模式中打开该项目并新建会话。
 
 执行记录保存在本包的 `data/receipts/`。当前识别的前缀形如 `cd /e/Projects/Demo && …`，目录使用不带引号和空格的 Git Bash 绝对路径。只有调用 ID、桥接会话、实际执行目录、剩余命令及其他历史均匹配时才复用。命中时 `data/proxy.log` 会出现 `CN SDK Bash execution receipt matched`。
 
-移除本包的项目 Hook 可使用菜单 **7**，或执行 `node tool.cjs disable-hook E:\Projects\Demo`。移动解压目录前先移除 Hook，移动后重新启用。
+执行 `.\QoderBridge.cmd disable-hook E:\Projects\Demo` 可移除本包添加的项目 Hook。移动解压目录前先移除 Hook，移动后重新启用。源码方式可将命令中的 `.\QoderBridge.cmd` 换成 `node tool.cjs`。
 
 ## 制作 Windows 便携包
 
@@ -110,7 +114,7 @@ runtime/
 python scripts/build-portable.py --runtime-dir .\runtime
 ```
 
-产物位于 `dist/QoderBridge-CN-SDK-SessionOptimized-Windows-x64.zip`。完整解压后双击 `QoderBridge.cmd`，即可使用菜单登录、启动、查看配置及停止；使用便携包的电脑无需安装 Node.js 或 Python。
+产物位于 `dist/QoderBridge-Windows-x64.zip`，解压后的目录为 `QoderBridge`。双击 `QoderBridge.cmd`，即可使用菜单登录、启动、查看配置及停止。每次操作后回到菜单，输入 `0` 退出窗口。使用便携包的电脑无需安装 Node.js 或 Python。
 
 打包脚本使用文件白名单，不包含 `.env`、`data/`、密钥、日志、对话或工作区文件，也不会启动模型或 CLI。复制已使用的便携文件夹到另一台电脑后，启动工具会生成该机器的新本地密钥；中国版账号仍需在该电脑登录。
 

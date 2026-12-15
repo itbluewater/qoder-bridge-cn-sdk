@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const { CfWorkerJsonSchemaValidator } = require('@modelcontextprotocol/sdk/validation/cfworker');
 const { SessionBridge, conversation, toolName, transcriptStore } = require('../clean/qodercn-sdk-bridge');
 const { buildRequest, frames } = require('../clean/api-codec');
+const { readClientHints } = require('../clean/client-hints');
 const { once } = require('node:events');
 const { createApp } = require('../clean/app');
 const nativeBridge = require('../clean/qodercn-sdk-bridge');
@@ -99,6 +100,24 @@ const schema = { type: 'object', properties: { enabled: { type: 'boolean' } }, r
 const tools = ['Read', 'Edit'].map(name => ({ type: 'function', name, description: name, parameters: schema }));
 const body = text => ({ model: 'deepseek-flash', input: [{ role: 'user', content: text }], tools, tool_choice: 'auto', max_output_tokens: 4096, parallel_tool_calls: true });
 async function collect(response) { const result = []; for await (const frame of frames(response)) result.push(frame); return result; }
+
+test('only documented client markers select client-specific session hints', () => {
+  const hints = (body, headers = {}) => readClientHints({ body, get: name => headers[name] });
+  const billing = { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.345; cc_entrypoint=claude-desktop-3p;' };
+  const desktop = { system: [billing] };
+  const harnessHeaders = { 'user-agent': 'deepseek-harness/0.3.0 (+https://example.invalid) dsh-profile/desktop' };
+  assert.equal(hints(desktop).kind, 'claude-desktop');
+  assert.equal(hints({ system: [{ type: 'text', text: 'System rules' }, billing] }).kind, 'generic');
+  assert.equal(hints({ messages: [{ role: 'user', content: billing.text }] }).kind, 'generic');
+  assert.equal(hints({ metadata: { user_id: '{broken' } }).kind, 'generic');
+  assert.equal(hints({ metadata: { user_id: '{"cc_entrypoint":"cli"}' }, ...desktop }).kind, 'generic');
+  assert.equal(hints(desktop, harnessHeaders).kind, 'generic');
+  assert.equal(hints({}, { 'x-claude-code-session-id': 'session', 'x-claude-code-request-class': 'auxiliary' }).kind, 'generic');
+  assert.equal(hints({}, harnessHeaders).kind, 'deepseek-harness');
+  assert.equal(hints({}, { 'user-agent': 'other/1 dsh-profile/desktop' }).kind, 'deepseek-harness');
+  assert.equal(hints({}, { 'user-agent': 'not-deepseek-harness/1' }).kind, 'generic');
+  assert.equal(hints({}, { ...harnessHeaders, 'x-deepseek-harness-session-id': 'first, second' }).sessionId, undefined);
+});
 
 test('CN SDK keeps pending MCP calls alive, returns real results, deduplicates retries and cleans cancellation', async () => {
   const fake = fakeRuntime();
@@ -321,6 +340,30 @@ test('HTTP aliases, both API formats and streaming keep using the same SDK/MCP f
       assert.equal(response.headers.get('x-qoder-transport'), 'mcp-native');
       await response.json();
     }
+
+    const originalBody = { model: 'deepseek-flash', messages: [{ role: 'user', content: 'Hello from a marked session' }] };
+    const sessionOf = async (path, body, extra) => {
+      const response = await post(path, body, { 'X-Qoder-Bridge-Session': '', ...extra });
+      assert.equal(response.status, 200);
+      const session = response.headers.get('x-qoder-bridge-session');
+      await response.json();
+      assert.ok(session);
+      return session;
+    };
+    const desktopBody = { ...originalBody, metadata: { user_id: '{"cc_entrypoint":"claude-desktop-3p"}' } };
+    const desktop = { 'x-claude-code-session-id': 'test-desktop', 'x-claude-code-request-class': 'main' };
+    const mainSession = await sessionOf('/v1/messages', desktopBody, desktop);
+    assert.notEqual(await sessionOf('/v1/messages', desktopBody, { ...desktop, 'x-claude-code-request-class': 'auxiliary' }), mainSession);
+    assert.notEqual(await sessionOf('/v1/messages', desktopBody, { ...desktop, 'x-claude-code-agent-id': 'agent-one' }), mainSession);
+    assert.equal(await sessionOf('/v1/messages', desktopBody, desktop), mainSession);
+    assert.equal(await sessionOf('/v1/messages', originalBody, { 'X-Session-Affinity': 'test-desktop' }), mainSession);
+
+    const harness = { 'user-agent': 'deepseek-harness/0.3.0 dsh-profile/desktop', 'x-deepseek-harness-session-id': 'test-harness' };
+    const harnessSession = await sessionOf('/v1/chat/completions', originalBody, harness);
+    assert.notEqual(await sessionOf('/v1/chat/completions', originalBody, { ...harness, 'x-deepseek-harness-compact': '1' }), harnessSession);
+    assert.equal(await sessionOf('/v1/chat/completions', originalBody, harness), harnessSession);
+    assert.equal(await sessionOf('/v1/chat/completions', originalBody, { 'user-agent': harness['user-agent'], 'X-Session-Affinity': 'test-harness' }), harnessSession);
+
     const beforeDenied = fake.queries.length;
     const foreign = await post('/v1/messages', { messages: [{ role: 'user', content: 'hello' }] }, { Origin: 'https://example.invalid' });
     assert.equal(foreign.status, 403);
