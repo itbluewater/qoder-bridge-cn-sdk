@@ -14,6 +14,7 @@ const arcCredits = require('./arc-credits');
 const { redactString } = require('./redact');
 const { resolveModelRoute } = require('./models');
 const { getCliBackend, getCliEnvironment } = require('./qodercn-cli');
+const { startRefreshableMcp } = require('./refreshable-mcp');
 const childProcess = require('node:child_process');
 const { syncBuiltinESMExports } = require('node:module');
 
@@ -48,6 +49,33 @@ function toolName(name) {
   // the readable hash is stable across catalog order, sessions and compaction.
   const readable = name.replace(/[^A-Za-z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 36) || 'tool';
   return readable + '_' + hash(name).slice(0, 12);
+}
+
+function buildToolCatalog(definitions, validators) {
+  const catalog = new Map();
+  for (const definition of definitions) {
+    const name = toolName(definition.name);
+    if (catalog.has(name)) throw invalid('duplicate_tool_name', 'Tool names must be unique.');
+    let validate;
+    try { validate = validators.getValidator(definition.parameters); }
+    catch { throw invalid('invalid_tool_schema', `Invalid JSON Schema for ${definition.name}.`); }
+    catalog.set(name, { definition, validate });
+  }
+  return catalog;
+}
+
+function discoveredToolAdditions(state, config, body, results) {
+  if (!state.refreshCatalog || !state.running || !results.length ||
+      hash({ ...state.config, tools: config.tools }) !== hash(config)) return [];
+  const old = new Map(state.config.tools.map(tool => [tool.name, tool]));
+  const next = new Map(config.tools.map(tool => [tool.name, tool]));
+  if ([...old].some(([name, tool]) => hash(tool) !== hash(next.get(name) ?? null))) return [];
+  const ids = new Set(results.filter(result => !result.is_error).map(result => result.tool_use_id));
+  const references = new Set(body.input.filter(item => item.type === 'function_call_output' && ids.has(item.call_id))
+    .flatMap(item => item.toolReferences || []));
+  const deferred = new Set(body.deferredTools);
+  const added = config.tools.filter(tool => !old.has(tool.name));
+  return added.every(tool => references.has(tool.name) && deferred.has(tool.name)) ? added : [];
 }
 
 function contentParts(content) {
@@ -190,7 +218,8 @@ function loadDependencies() {
     import('@modelcontextprotocol/sdk/server/mcp.js'),
     import('@modelcontextprotocol/sdk/types.js'),
     import('@modelcontextprotocol/sdk/validation/cfworker'),
-  ]).then(([sdk, mcp, types, validation]) => ({ sdk, ...mcp, ...types, ...validation }));
+    import('@modelcontextprotocol/sdk/server/streamableHttp.js'),
+  ]).then(([sdk, mcp, types, validation, http]) => ({ sdk, ...mcp, ...types, ...validation, ...http }));
 }
 
 // SessionStore is the SDK's external transcript interface. At a history reset,
@@ -277,7 +306,8 @@ class SessionBridge {
     state.closing = (async () => {
       try { await state.query?.close(); } catch { /* Abort already terminated the session. */ }
       await state.pump;
-      await state.server?.close();
+      try { await state.server?.close(); }
+      finally { await state.refreshableMcp?.close(); }
       if (!preserveDirectory && path.dirname(state.directory) === path.resolve(os.tmpdir()) && path.basename(state.directory).startsWith('qoder-api-')) {
         await fs.promises.rm(state.directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       }
@@ -296,16 +326,10 @@ class SessionBridge {
     if (hint) this.hints.set(hint, state);
     try {
       const validators = new runtime.CfWorkerJsonSchemaValidator();
-      const catalog = new Map();
-      for (const definition of config.tools) {
-        const name = toolName(definition.name);
-        if (catalog.has(name)) throw invalid('duplicate_tool_name', 'Tool names must be unique.');
-        let validate;
-        try { validate = validators.getValidator(definition.parameters); }
-        catch { throw invalid('invalid_tool_schema', `Invalid JSON Schema for ${definition.name}.`); }
-        catalog.set(name, { definition, validate });
-      }
-      const server = state.server = new runtime.McpServer({ name: 'bridge', version: '2.0.0' }, { capabilities: { tools: {} } });
+      let catalog = buildToolCatalog(config.tools, validators);
+      const refreshable = Boolean(body.deferredTools?.length && config.tools.length);
+      const server = state.server = new runtime.McpServer({ name: 'bridge', version: '2.0.0' },
+        { capabilities: { tools: refreshable ? { listChanged: true } : {} } });
       server.server.setRequestHandler(runtime.ListToolsRequestSchema, async () => ({ tools: [...catalog].map(([name, { definition }]) => ({ name, description: definition.description || definition.name, inputSchema: definition.parameters })) }));
       server.server.setRequestHandler(runtime.CallToolRequestSchema, async (request, extra) => {
         const tool = catalog.get(request.params.name);
@@ -337,12 +361,37 @@ class SessionBridge {
       const seed = messages.slice(0, -1);
       const store = seed.length ? transcriptStore(state.id, seed, config.model) : undefined;
       state.policy = body.tool_choice;
+      if (refreshable) {
+        let acknowledgeCatalog;
+        state.refreshableMcp = await startRefreshableMcp(server, runtime.StreamableHTTPServerTransport,
+          tools => acknowledgeCatalog?.(tools));
+        state.refreshCatalog = async (nextConfig, added, signal) => {
+          const updated = buildToolCatalog(nextConfig.tools, validators);
+          const names = added.map(tool => toolName(tool.name));
+          const deadline = AbortSignal.any([state.abort.signal, AbortSignal.timeout(4000), ...(signal ? [signal] : [])]);
+          // In-process SDK MCP only relays RPC replies. Send the notification
+          // on the standalone HTTP stream and wait for the updated tools/list.
+          catalog = updated;
+          const listed = new Promise(resolve => {
+            acknowledgeCatalog = tools => {
+              const visible = new Set(tools.map(tool => tool.name));
+              if (names.every(name => visible.has(name))) resolve(true);
+            };
+          });
+          try {
+            await waitForInitialization(server.server.sendToolListChanged(), deadline);
+            return await waitForInitialization(listed, deadline);
+          } finally {
+            acknowledgeCatalog = undefined;
+          }
+        };
+      }
       state.query = runtime.sdk.query({ prompt: state.input, options: {
         daemon: runtime.daemon, cwd: state.directory, sessionId: seed.length ? undefined : state.id,
         ...(store ? { resume: state.id, sessionStore: store } : { persistSession: false }),
         abortController: state.abort, model: config.model, tools: [], allowedTools: ['mcp__bridge__*'], permissionMode: 'default',
         strictMcpConfig: true, settingSources: [], settings: { mcp: { lazyLoad: false } },
-        mcpServers: { bridge: { type: 'sdk', name: 'bridge', instance: server } },
+        mcpServers: { bridge: state.refreshableMcp?.config || { type: 'sdk', name: 'bridge', instance: server } },
         includePartialMessages: true,
         extraArgs: { 'max-output-tokens': String(body.max_output_tokens), ...(config.effort ? { 'reasoning-effort': config.effort } : {}) },
         systemPrompt: config.instructions,
@@ -489,7 +538,37 @@ class SessionBridge {
     }
     if (!state || !continues || state.configId !== configId) {
       const previous = state;
+      const added = previous && continues ? discoveredToolAdditions(previous, config, body, results) : [];
+      if (added.length) {
+        previous.busy = true;
+        previous.activeFingerprint = fingerprint;
+        previous.idle = new Promise(resolve => { previous.releaseIdle = resolve; });
+      }
       const opening = (async () => {
+        if (added.length) {
+          try {
+            if (await previous.refreshCatalog(config, added, signal) && !previous.closed &&
+                results.every(result => previous.pending.has(result.tool_use_id))) {
+              previous.config = config;
+              previous.configId = configId;
+              log('CN SDK tool catalog refreshed', { session: previous.id, tools_added: added.length });
+              return previous;
+            }
+          } catch (error) {
+            if (signal?.aborted) {
+              await this.dispose(previous);
+              throw error;
+            }
+            if (error instanceof AppError && error.status === 400) {
+              previous.busy = false;
+              previous.activeFingerprint = undefined;
+              previous.releaseIdle();
+              throw error;
+            }
+            log('CN SDK tool catalog refresh failed', { session: previous.id, code: error.code || error.name });
+          }
+          log('CN SDK tool catalog refresh unavailable', { session: previous.id });
+        }
         if (previous) {
           // A genuine history/config change imports native history, but keeps
           // the same private workspace. Completed client tools are not rerun.
@@ -497,15 +576,16 @@ class SessionBridge {
             configuration_changed: previous.configId !== configId, tools_changed: hash(previous.config.tools) !== hash(config.tools) });
           await this.dispose(previous, undefined, true);
         }
-        return this.create(body, messages, config, scope, hintKey, previous?.directory, usageSessionId);
+        const directory = previous && fs.existsSync(previous.directory) ? previous.directory : undefined;
+        return this.create(body, messages, config, scope, hintKey, directory, usageSessionId);
       })();
       this.opening.set(openingKey, opening);
       try { state = await opening; }
       finally { this.opening.delete(openingKey); }
     }
     if (signal?.aborted) { await this.dispose(state); throw new AppError(499, 'request_cancelled', 'Request was cancelled.'); }
+    if (!state.busy) state.idle = new Promise(resolve => { state.releaseIdle = resolve; });
     state.busy = true;
-    if (!state.initializing) state.idle = new Promise(resolve => { state.releaseIdle = resolve; });
     state.activeFingerprint = fingerprint;
     state.policy = body.tool_choice;
     this.touch(state);

@@ -8,11 +8,18 @@ const { redactString } = require('./redact');
 const { trackRequest, extractTextFromMessages } = require('./usage');
 
 const invalid = message => new AppError(400, 'invalid_request', message, 'invalid_request_error');
+const toolReferenceText = name => `Discovered client tool: ${JSON.stringify(name)}.`;
 
-function parts(content, role) {
+function parts(content, role, toolNames) {
   if (typeof content === 'string') return content;
   return (content || []).map(block => {
     if (block.type === 'text') return { type: role === 'assistant' ? 'output_text' : 'input_text', text: block.text };
+    if (block.type === 'tool_reference' && toolNames) {
+      if (typeof block.tool_name !== 'string' || !block.tool_name.trim()) throw invalid('tool_reference requires a non-empty tool_name.');
+      if (!toolNames.has(block.tool_name)) throw invalid(`Tool reference ${JSON.stringify(block.tool_name)} not found in available tools.`);
+      // The Qoder MCP catalog already supplies the schema for the named tool.
+      return { type: 'input_text', text: toolReferenceText(block.tool_name) };
+    }
     if (block.type === 'document') {
       const source = block.source;
       let text;
@@ -52,6 +59,16 @@ function isDesktopRuntimeNotice(text) {
 function buildRequest(body, anthropic) {
   if (!body || typeof body !== 'object') throw invalid('Request body must be an object.');
   if (!Array.isArray(body.messages) || !body.messages.length) throw invalid('messages must be non-empty.');
+  if (body.tools !== undefined && !Array.isArray(body.tools)) throw invalid('tools must be an array.');
+  const tools = (body.tools || []).map(tool => {
+    if (!tool || typeof tool !== 'object') throw invalid('Each tool must be an object.');
+    const fn = anthropic ? tool : tool.function;
+    if ((!anthropic && tool.type !== 'function') || typeof fn?.name !== 'string' || !fn.name || (anthropic && tool.type && tool.type !== 'custom')) {
+      throw invalid('Bridge accepts client function tools only.');
+    }
+    return { type: 'function', name: fn.name, description: fn.description || '', parameters: (anthropic ? fn.input_schema : fn.parameters) || { type: 'object', properties: {} }, strict: false };
+  });
+  const toolNames = anthropic ? new Set(tools.map(tool => tool.name)) : undefined;
   const input = [];
   if (anthropic && body.system) input.push({ role: 'system', content: parts(body.system, 'system') });
   for (const message of body.messages) {
@@ -75,7 +92,11 @@ function buildRequest(body, anthropic) {
           input.push({ type: 'function_call', call_id: block.id, name: block.name, arguments: JSON.stringify(block.input || {}) });
         } else if (block.type === 'tool_result') {
           flush();
-          input.push({ type: 'function_call_output', call_id: block.tool_use_id, output: parts(block.content || '', 'user'), ...(block.is_error ? { is_error: true } : {}) });
+          const output = parts(block.content || '', 'user', toolNames);
+          const references = Array.isArray(block.content)
+            ? block.content.filter(part => part.type === 'tool_reference').map(part => part.tool_name) : [];
+          input.push({ type: 'function_call_output', call_id: block.tool_use_id, output,
+            ...(references.length ? { toolReferences: references } : {}), ...(block.is_error ? { is_error: true } : {}) });
         } else pending.push(block);
       }
       flush();
@@ -86,15 +107,6 @@ function buildRequest(body, anthropic) {
       }
     }
   }
-  if (body.tools !== undefined && !Array.isArray(body.tools)) throw invalid('tools must be an array.');
-  const tools = (body.tools || []).map(tool => {
-    if (!tool || typeof tool !== 'object') throw invalid('Each tool must be an object.');
-    const fn = anthropic ? tool : tool.function;
-    if ((!anthropic && tool.type !== 'function') || typeof fn?.name !== 'string' || !fn.name || (anthropic && tool.type && tool.type !== 'custom')) {
-      throw invalid('Bridge accepts client function tools only.');
-    }
-    return { type: 'function', name: fn.name, description: fn.description || '', parameters: (anthropic ? fn.input_schema : fn.parameters) || { type: 'object', properties: {} }, strict: false };
-  });
   let choice = body.tool_choice;
   if (anthropic && choice) choice = choice.type === 'any' ? 'required' : choice.type === 'tool' ? { name: choice.name } : choice.type;
   if (choice && typeof choice === 'object') {
@@ -119,6 +131,10 @@ function buildRequest(body, anthropic) {
   const history = [];
   let desktopCwd;
   for (const item of input) {
+    // Claude Code appends a changing estimate for its own context budget.
+    // Qoder has a separate budget, so this is neither a rule nor conversation history.
+    if (anthropic && item.role === 'system' &&
+        /^<system-reminder>\s*<total_tokens>\d+ tokens left<\/total_tokens>\s*<\/system-reminder>$/.test(item.content.trim())) continue;
     // Qoder accepts conversation input as user/assistant messages. Keep a
     // Desktop event at its turn, including when a client tool result is pending.
     if (history.length && item.role === 'system' && isDesktopRuntimeNotice(item.content)) {
@@ -135,6 +151,8 @@ function buildRequest(body, anthropic) {
     ...(instructions.size ? { instructions: [...instructions].join('\n\n') } : {}),
     stream: true, store: false, max_output_tokens: max,
     tools, tool_choice: choice || 'auto',
+    ...(anthropic && body.tools?.some(tool => tool.defer_loading === true)
+      ? { deferredTools: body.tools.filter(tool => tool.defer_loading === true).map(tool => tool.name) } : {}),
     parallel_tool_calls: body.parallel_tool_calls !== false && body.tool_choice?.disable_parallel_tool_use !== true,
   };
 }
@@ -297,6 +315,7 @@ function tokenCountText(content) {
       if (typeof part === 'string') return part;
       if (!part || typeof part !== 'object') return '';
       if (part.type === 'text') return part.text || '';
+      if (part.type === 'tool_reference' && typeof part.tool_name === 'string') return toolReferenceText(part.tool_name);
       if (part.type === 'tool_result') {
         const toolText = tokenCountText(part.content);
         return toolText ? `<tool_result id="${part.tool_use_id || ''}">\n${toolText}\n</tool_result>` : '';

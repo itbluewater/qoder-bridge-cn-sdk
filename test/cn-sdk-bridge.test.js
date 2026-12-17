@@ -3,6 +3,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { CfWorkerJsonSchemaValidator } = require('@modelcontextprotocol/sdk/validation/cfworker');
+const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
+const { StreamableHTTPClientTransport } = require('@modelcontextprotocol/sdk/client/streamableHttp.js');
+const { McpServer: HttpMcpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
+const { StreamableHTTPServerTransport } = require('@modelcontextprotocol/sdk/server/streamableHttp.js');
+const { ListToolsRequestSchema, CallToolRequestSchema, ToolListChangedNotificationSchema } = require('@modelcontextprotocol/sdk/types.js');
 const { SessionBridge, conversation, toolName, transcriptStore } = require('../clean/qodercn-sdk-bridge');
 const { buildRequest, frames } = require('../clean/api-codec');
 const { readClientHints } = require('../clean/client-hints');
@@ -30,7 +35,7 @@ function queue() {
   };
 }
 
-function fakeRuntime(initializationGate = Promise.resolve()) {
+function fakeRuntime(initializationGate = Promise.resolve(), runTurn) {
   const queries = [];
   let starts = 0;
   class McpServer {
@@ -39,6 +44,7 @@ function fakeRuntime(initializationGate = Promise.resolve()) {
   }
   const runtime = {
     McpServer, ListToolsRequestSchema: 'list', CallToolRequestSchema: 'call', CfWorkerJsonSchemaValidator,
+    ...(runTurn ? { McpServer: HttpMcpServer, ListToolsRequestSchema, CallToolRequestSchema, StreamableHTTPServerTransport } : {}),
     sdk: {
       qodercliAuth: () => ({ type: 'qodercli' }),
       async startDaemon(options) {
@@ -54,10 +60,21 @@ function fakeRuntime(initializationGate = Promise.resolve()) {
         let closed = false;
         let driver;
         const turns = [];
+        const mcp = options.mcpServers.bridge.type === 'http' ? new Client({ name: 'fake-qoder', version: '1.0.0' }) : undefined;
+        let listed = [];
+        const discover = async () => { listed = (await mcp.listTools()).tools; };
+        mcp?.setNotificationHandler(ToolListChangedNotificationSchema, discover);
         const query = {
-          options, results: [], inputs: [],
-          initializationResult: async () => ({}),
-          async close() { closed = true; output.close(); await driver; },
+          options, results: [], inputs: [], mcp,
+          async initializationResult() {
+            if (mcp) {
+              await mcp.connect(new StreamableHTTPClientTransport(new URL(options.mcpServers.bridge.url)));
+              await discover();
+            }
+            return {};
+          },
+          async mcpServerStatus() { return [{ name: 'bridge', status: 'connected', tools: listed }]; },
+          async close() { closed = true; output.close(); await mcp?.close(); await driver; },
           [Symbol.asyncIterator]: () => output[Symbol.asyncIterator](),
         };
         queries.push(query);
@@ -72,7 +89,10 @@ function fakeRuntime(initializationGate = Promise.resolve()) {
               turns.push((async () => {
                 const text = input.message.content.filter(block => block.type === 'text').map(block => block.text).join('');
                 if (text === 'WAIT') return;
-                if (text === 'TOOLS') {
+                if (runTurn) {
+                  const reply = await runTurn(input.message.content, query);
+                  output.push({ type: 'assistant', message: { id: 'native_' + queries.length, content: [{ type: 'text', text: reply }] } });
+                } else if (text === 'TOOLS') {
                   const server = options.mcpServers.bridge.instance;
                   const catalog = await server.handlers.get('list')();
                   assert.deepEqual(catalog.tools.map(tool => tool.name).sort(), ['Edit', 'Read']);
@@ -117,6 +137,109 @@ test('only documented client markers select client-specific session hints', () =
   assert.equal(hints({}, { 'user-agent': 'other/1 dsh-profile/desktop' }).kind, 'deepseek-harness');
   assert.equal(hints({}, { 'user-agent': 'not-deepseek-harness/1' }).kind, 'generic');
   assert.equal(hints({}, { ...harnessHeaders, 'x-deepseek-harness-session-id': 'first, second' }).sessionId, undefined);
+});
+
+test('Anthropic tool search results allow calling the discovered tool and continuing the conversation', async t => {
+  const name = 'mcp__docs__lookup';
+  const searchInput = { query: 'select:' + name };
+  const discoveredTool = { name, input_schema: schema, defer_loading: true };
+  const searchTool = { name: 'ToolSearch', input_schema: { type: 'object',
+    properties: { query: { type: 'string' } }, required: ['query'] } };
+  let searches = 0;
+  let lookups = 0;
+
+  const fake = fakeRuntime(Promise.resolve(), async (content, query) => {
+    if (content.some(block => block.type === 'text' && block.text === 'Continue')) return 'same conversation';
+    const call = (name, args) => query.mcp.callTool({ name, arguments: args });
+    let result = content.find(block => block.type === 'tool_result');
+    if (!result) {
+      searches++;
+      result = await call(searchTool.name, searchInput);
+    }
+    assert.deepEqual(result.content, [
+      { type: 'text', text: 'Search matched one tool.' },
+      { type: 'text', text: 'Discovered client tool: "' + name + '".' },
+    ]);
+    const [catalog] = await query.mcpServerStatus();
+    assert.deepEqual(catalog.tools.find(tool => tool.name === name).inputSchema, schema);
+    lookups++;
+    const lookup = await call(name, { enabled: false });
+    assert.deepEqual(lookup.content, [{ type: 'text', text: 'lookup result' }]);
+    return 'used the discovered tool';
+  });
+  t.mock.method(SessionBridge.prototype, 'runtime', async () => ({ ...fake.runtime, daemon: { async stop() {} } }));
+  const previousKey = process.env.PROXY_API_KEY;
+  process.env.PROXY_API_KEY = 'local-tool-search-test-key';
+  const server = createApp().listen(0, '127.0.0.1');
+  try {
+    await once(server, 'listening');
+    for (const lateDefinition of [false, true]) {
+      const catalog = lateDefinition
+        ? [searchTool, { name: 'DeferredToolPlaceholder', input_schema: { type: 'object' }, defer_loading: true }]
+        : [searchTool, discoveredTool];
+      const request = { model: 'deepseek-flash', tools: catalog, messages: [{ role: 'user', content: 'Find and use the lookup tool.' }] };
+      const post = messages => fetch('http://127.0.0.1:' + server.address().port + '/v1/messages', {
+        method: 'POST',
+        headers: { 'x-api-key': process.env.PROXY_API_KEY, 'Content-Type': 'application/json',
+          'anthropic-beta': 'tool-search-tool-2025-10-19', 'X-Qoder-Bridge-Session': 'tool-search-' + lateDefinition },
+        body: JSON.stringify({ ...request, messages }),
+        signal: AbortSignal.timeout(5000),
+      });
+      const before = fake.queries.length;
+      const first = await post(request.messages);
+      const search = await first.json();
+      assert.equal(first.status, 200, JSON.stringify(search));
+      assert.equal(search.content[0].name, searchTool.name);
+      assert.deepEqual(search.content[0].input, searchInput);
+      const originalQuery = fake.queries.at(-1);
+      const searchResult = reference => [...request.messages, { role: 'assistant', content: search.content },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: search.content[0].id, content: [
+          { type: 'text', text: 'Search matched one tool.' },
+          { type: 'tool_reference', tool_name: reference },
+        ] }] }];
+
+      if (lateDefinition) request.tools = [...catalog, discoveredTool];
+      if (!lateDefinition) {
+        const invalid = await post(searchResult('undeclared_tool'));
+        assert.equal(invalid.status, 400);
+        assert.match((await invalid.json()).error.message, /Tool reference .* not found/);
+      }
+      const searched = [...searchResult(name), { role: 'system', content: [
+        { type: 'text', text: '<system-reminder>\n<total_tokens>14999998 tokens left</total_tokens>\n</system-reminder>' },
+      ] }];
+      const second = await post(searched);
+      const discovery = await second.json();
+      assert.equal(second.status, 200, JSON.stringify(discovery));
+      assert.equal(discovery.content[0].name, name);
+      assert.deepEqual(discovery.content[0].input, { enabled: false });
+      assert.equal(fake.queries.length, before + 1);
+      const continuedQuery = fake.queries.at(-1);
+      assert.equal(continuedQuery, originalQuery);
+      assert.equal(second.headers.get('X-Qoder-Bridge-Session'), first.headers.get('X-Qoder-Bridge-Session'));
+
+      const lookedUp = [...searched, { role: 'assistant', content: discovery.content }, { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: discovery.content[0].id, content: 'lookup result' },
+      ] }];
+      const third = await post(lookedUp);
+      const answer = await third.json();
+      assert.equal(third.status, 200, JSON.stringify(answer));
+      assert.equal(answer.content[0].text, 'used the discovered tool');
+      const fourth = await post([...lookedUp, { role: 'assistant', content: answer.content }, { role: 'user', content: 'Continue' }]);
+      const continuation = await fourth.json();
+      assert.equal(fourth.status, 200, JSON.stringify(continuation));
+      assert.equal(continuation.content[0].text, 'same conversation');
+      assert.equal(fake.queries.at(-1), continuedQuery);
+      assert.equal(fourth.headers.get('X-Qoder-Bridge-Session'), second.headers.get('X-Qoder-Bridge-Session'));
+    }
+    assert.equal(searches, 2);
+    assert.equal(lookups, 2);
+  } finally {
+    await nativeBridge.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    if (previousKey === undefined) delete process.env.PROXY_API_KEY;
+    else process.env.PROXY_API_KEY = previousKey;
+  }
 });
 
 test('CN SDK keeps pending MCP calls alive, returns real results, deduplicates retries and cleans cancellation', async () => {
